@@ -19,17 +19,21 @@ namespace TNTradePanel.Indicator
             Entry,
             Stop,
             TakeProfit,
-            BreakEven
+            BreakEven,
+            CloseThrough
         }
 
         private DragTarget dragging;
         private bool mouseHooked;
-        private int hubSeq;
+        private int hubSeq = -1;
+        private string listenerKey;
         private int maExitPulse;
         private bool maExitLatched;
         private bool maExitSeeded;
         private int maExitPeriodSeen = -1;
         private int maExitTypeSeen = -1;
+        private int closeThroughPulse;
+        private int closeThroughArmedCount = -1;
 
         public TNTradePanelLines()
             : base()
@@ -41,21 +45,26 @@ namespace TNTradePanel.Indicator
 
         public override string ShortName => "TNTP Lines";
 
+        private string HubKey => TradeSetupHub.KeyFor(this.Symbol);
+
+        private TradeSetup Hub => TradeSetupHub.Get(this.HubKey);
+
         protected override void OnInit()
         {
-            TradeSetupHub.AddListener();
+            this.EnsureHubListener();
             this.HookMouse();
         }
 
         protected override void OnClear()
         {
-            TradeSetupHub.RemoveListener();
+            this.ReleaseHubListener();
             this.UnhookMouse();
             base.OnClear();
         }
 
         public override void Dispose()
         {
+            this.ReleaseHubListener();
             this.UnhookMouse();
             base.Dispose();
         }
@@ -85,7 +94,7 @@ namespace TNTradePanel.Indicator
             this.HookMouse();
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 // BE is owned by the BE button; only Entry/TP count as setup lines here.
                 bool extras = setup.ShowEntry || setup.ShowTakeProfit;
                 bool hasPosition = this.FindOpenPosition() != null;
@@ -96,7 +105,7 @@ namespace TNTradePanel.Indicator
                         setup.ClearUnlockedLines();
                     else
                         setup.ClearLines();
-                    TradeSetupHub.NotifySetupChanged();
+                    TradeSetupHub.NotifySetupChanged(this.HubKey);
                     this.CurrentChart?.RedrawBuffer();
                     return;
                 }
@@ -104,7 +113,7 @@ namespace TNTradePanel.Indicator
                 this.PlaceDirectionLines(setup, keepExistingStop: hasPosition && setup.ShowStop);
             }
 
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
@@ -133,6 +142,9 @@ namespace TNTradePanel.Indicator
             {
                 setup.ShowStop = true;
             }
+
+            if (setup.ShowStop && setup.StopLoss.HasValue)
+                setup.StopLoss = this.CapFixedLossStop(setup, setup.StopLoss.Value);
         }
 
         private void ApplyOrient()
@@ -140,12 +152,12 @@ namespace TNTradePanel.Indicator
             this.HookMouse();
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 if (!setup.ShowEntry && !setup.ShowTakeProfit && !setup.ShowStop)
                     return;
                 this.PlaceDirectionLines(setup, keepExistingStop: this.FindOpenPosition() != null && setup.ShowStop);
             }
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
@@ -154,12 +166,12 @@ namespace TNTradePanel.Indicator
             this.HookMouse();
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 if (setup.ShowBreakEven && setup.BreakEven.HasValue)
                 {
                     setup.ShowBreakEven = false;
                     setup.BreakEven = null;
-                    TradeSetupHub.NotifySetupChanged();
+                    TradeSetupHub.NotifySetupChanged(this.HubKey);
                     this.CurrentChart?.RedrawBuffer();
                     return;
                 }
@@ -179,15 +191,62 @@ namespace TNTradePanel.Indicator
                 setup.ShowBreakEven = true;
             }
 
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
+            this.CurrentChart?.RedrawBuffer();
+        }
+
+        private void ApplyDrawCloseThrough()
+        {
+            this.HookMouse();
+            bool placed = false;
+            lock (TradeSetupHub.Sync)
+            {
+                TradeSetup setup = this.Hub;
+                if (setup.ShowCloseThrough && setup.CloseThrough.HasValue)
+                {
+                    setup.ShowCloseThrough = false;
+                    setup.CloseThrough = null;
+                    this.closeThroughArmedCount = -1;
+                }
+                else
+                {
+                    Position position = this.FindOpenPosition();
+                    if (position != null && setup.ShowStop && setup.StopLoss.HasValue)
+                    {
+                        int direction = position.Side == Side.Buy ? 1 : -1;
+                        double tick = this.Symbol != null && this.Symbol.TickSize > 0 ? this.Symbol.TickSize : 0.25;
+                        int offset = Math.Max(0, setup.CloseThroughOffsetTicks);
+                        double raw = setup.StopLoss.Value + direction * offset * tick;
+                        double market = this.GetMarketPrice();
+                        if (market <= 0)
+                            market = position.OpenPrice;
+                        if (market > 0)
+                        {
+                            if (direction > 0 && raw >= market)
+                                raw = market - tick;
+                            else if (direction < 0 && raw <= market)
+                                raw = market + tick;
+                        }
+
+                        setup.CloseThrough = PositionSizing.RoundToTick(this.Symbol, raw);
+                        setup.ShowCloseThrough = true;
+                        this.closeThroughArmedCount = -1;
+                        placed = true;
+                    }
+                }
+            }
+
+            if (!placed && this.closeThroughArmedCount >= 0)
+                this.closeThroughArmedCount = -1;
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
         private void ApplyClearLines()
         {
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.ClearLines();
-            TradeSetupHub.NotifySetupChanged();
+                this.Hub.ClearLines();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
@@ -205,10 +264,10 @@ namespace TNTradePanel.Indicator
                     e.Handled = true;
                     lock (TradeSetupHub.Sync)
                     {
-                        TradeSetupHub.Current.ShowTakeProfit = false;
-                        TradeSetupHub.Current.TakeProfit = null;
+                        this.Hub.ShowTakeProfit = false;
+                        this.Hub.TakeProfit = null;
                     }
-                    TradeSetupHub.NotifySetupChanged();
+                    TradeSetupHub.NotifySetupChanged(this.HubKey);
                     this.CurrentChart?.RedrawBuffer();
                 }
                 return;
@@ -223,7 +282,7 @@ namespace TNTradePanel.Indicator
 
             e.Handled = true;
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.Dragging = true;
+                this.Hub.Dragging = true;
             this.ApplyDrag(e.Location.Y);
         }
 
@@ -244,8 +303,8 @@ namespace TNTradePanel.Indicator
                 this.SnapStopIfWidened();
             this.dragging = DragTarget.None;
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.Dragging = false;
-            TradeSetupHub.NotifySetupChanged();
+                this.Hub.Dragging = false;
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
@@ -258,7 +317,7 @@ namespace TNTradePanel.Indicator
             double price = PositionSizing.RoundToTick(this.Symbol, converter.GetPrice(y));
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 switch (this.dragging)
                 {
                     case DragTarget.Entry:
@@ -274,17 +333,93 @@ namespace TNTradePanel.Indicator
                     case DragTarget.BreakEven:
                         setup.BreakEven = price;
                         break;
+                    case DragTarget.CloseThrough:
+                        setup.CloseThrough = price;
+                        setup.ShowCloseThrough = true;
+                        break;
                 }
             }
 
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
         private void ApplyStopDrag(TradeSetup setup, double price)
         {
-            setup.StopLoss = price;
+            setup.StopLoss = this.CapFixedLossStop(setup, price);
             setup.ShowStop = true;
+        }
+
+        /// <summary>
+        /// Fixed-size mode: a stop farther than LossLimitUsd is pulled in.
+        /// With an entry line the anchor is that line. Without one, the anchor is the live
+        /// price, so a stop that price has run away from is pulled back to the limit.
+        /// A tighter stop is not moved. Caller holds the hub lock when the setup is shared.
+        /// </summary>
+        private double CapFixedLossStop(TradeSetup setup, double stop)
+        {
+            if (this.Symbol == null || setup == null || !setup.UseFixedContracts)
+                return stop;
+
+            double tick = this.Symbol.TickSize > 0 ? this.Symbol.TickSize : 0.25;
+            double market = this.GetMarketPrice();
+            int direction = PositionSizing.FixedLossDirection(setup, this.PositionDirection(), stop, market, tick);
+            if (direction == 0)
+                return stop;
+
+            double anchor = PositionSizing.FixedLossAnchor(this.Symbol, setup, direction, market);
+            if (anchor <= 0)
+                return stop;
+
+            return PositionSizing.ClampStopToFixedLoss(this.Symbol, setup, stop, anchor, direction, market);
+        }
+
+        private bool TryTightenFixedLossStop(TradeSetup setup)
+        {
+            if (setup == null || !setup.ShowStop || !setup.StopLoss.HasValue)
+                return false;
+
+            double tick = this.Symbol != null && this.Symbol.TickSize > 0 ? this.Symbol.TickSize : 0.25;
+            double capped = this.CapFixedLossStop(setup, setup.StopLoss.Value);
+            if (Math.Abs(capped - setup.StopLoss.Value) < tick * 0.5)
+                return false;
+
+            setup.StopLoss = capped;
+            return true;
+        }
+
+        /// <summary>
+        /// Keeps a fixed-size stop inside the loss limit as price (or the limit) changes.
+        /// Skipped while a line is being dragged — the drag itself is capped.
+        /// </summary>
+        private void ApplyFixedLossStopCap(bool redraw)
+        {
+            if (this.Symbol == null || this.dragging != DragTarget.None)
+                return;
+
+            bool changed = false;
+            lock (TradeSetupHub.Sync)
+            {
+                TradeSetup setup = this.Hub;
+                if (setup.Dragging || !this.TryTightenFixedLossStop(setup))
+                    return;
+                changed = true;
+            }
+
+            if (!changed)
+                return;
+
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
+            if (redraw)
+                this.CurrentChart?.RedrawBuffer();
+        }
+
+        private int PositionDirection()
+        {
+            Position position = this.FindOpenPosition();
+            if (position == null)
+                return 0;
+            return position.Side == Side.Buy ? 1 : -1;
         }
 
         private void SnapStopIfWidened()
@@ -295,7 +430,7 @@ namespace TNTradePanel.Indicator
 
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 if (!setup.StopLocked || !setup.StopLoss.HasValue)
                     return;
 
@@ -385,8 +520,10 @@ namespace TNTradePanel.Indicator
 
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = TradeSetupHub.Current;
+                setup = this.Hub;
 
+            if (setup.ShowCloseThrough && setup.CloseThrough.HasValue && Near(y, converter.GetChartY(setup.CloseThrough.Value)))
+                return DragTarget.CloseThrough;
             if (setup.ShowBreakEven && setup.BreakEven.HasValue && Near(y, converter.GetChartY(setup.BreakEven.Value)))
                 return DragTarget.BreakEven;
             if (setup.ShowTakeProfit && setup.TakeProfit.HasValue && Near(y, converter.GetChartY(setup.TakeProfit.Value)))
@@ -401,7 +538,7 @@ namespace TNTradePanel.Indicator
         private const float HandleHeight = 20f;
 
         private static readonly DragTarget[] HandleHitOrder =
-            { DragTarget.BreakEven, DragTarget.TakeProfit, DragTarget.Entry, DragTarget.Stop };
+            { DragTarget.CloseThrough, DragTarget.BreakEven, DragTarget.TakeProfit, DragTarget.Entry, DragTarget.Stop };
 
         private readonly Dictionary<DragTarget, RectangleF> handleRects = new Dictionary<DragTarget, RectangleF>();
 
@@ -413,6 +550,7 @@ namespace TNTradePanel.Indicator
         public override void OnPaintChart(PaintChartEventArgs args)
         {
             this.PollHub();
+            this.ApplyFixedLossStopCap(redraw: false);
             base.OnPaintChart(args);
             if (args?.Graphics == null || this.CurrentChart?.MainWindow == null)
                 return;
@@ -423,7 +561,7 @@ namespace TNTradePanel.Indicator
 
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = TradeSetupHub.Current;
+                setup = this.Hub;
 
             lock (this.handleRects)
                 this.handleRects.Clear();
@@ -447,6 +585,8 @@ namespace TNTradePanel.Indicator
                         this.DrawLevel(gr, converter, clip, font, setup.TakeProfit.Value, Color.FromArgb(setup.TakeProfitColorArgb), "TP", setup, DragTarget.TakeProfit);
                     if (setup.ShowBreakEven && setup.BreakEven.HasValue)
                         this.DrawLevel(gr, converter, clip, font, setup.BreakEven.Value, Color.FromArgb(setup.BreakEvenColorArgb), "BE", setup, DragTarget.BreakEven);
+                    if (setup.ShowCloseThrough && setup.CloseThrough.HasValue)
+                        this.DrawLevel(gr, converter, clip, font, setup.CloseThrough.Value, Color.FromArgb(setup.CloseThroughColorArgb), "AZ", setup, DragTarget.CloseThrough);
                 }
             }
             finally
@@ -597,7 +737,9 @@ namespace TNTradePanel.Indicator
             if (args == null || args.Reason != UpdateReason.HistoricalBar)
             {
                 this.ApplyScalpTrail();
+                this.ApplyFixedLossStopCap(redraw: true);
                 this.CheckMaExit();
+                this.CheckCloseThrough();
             }
         }
 
@@ -618,7 +760,7 @@ namespace TNTradePanel.Indicator
             int offsetTicks;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 on = setup.ScalpingOn;
                 dragging = setup.Dragging;
                 stop = setup.ShowStop ? setup.StopLoss : null;
@@ -667,7 +809,7 @@ namespace TNTradePanel.Indicator
 
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 if (!setup.ScalpingOn || setup.Dragging || !setup.ShowStop || !setup.StopLoss.HasValue)
                     return;
                 bool tighter = direction > 0
@@ -678,7 +820,7 @@ namespace TNTradePanel.Indicator
                 setup.StopLoss = newStop;
             }
 
-            TradeSetupHub.NotifyScalpStop();
+            TradeSetupHub.NotifyScalpStop(this.HubKey);
             this.CurrentChart?.RedrawBuffer();
         }
 
@@ -742,17 +884,40 @@ namespace TNTradePanel.Indicator
             return this.Count > 0 ? this.GetPrice(PriceType.Close, 0) : 0;
         }
 
+        private void EnsureHubListener()
+        {
+            string key = this.HubKey;
+            if (string.Equals(key, this.listenerKey, StringComparison.Ordinal))
+                return;
+            this.ReleaseHubListener();
+            TradeSetupHub.AddListener(key);
+            this.listenerKey = key;
+            this.hubSeq = -1;
+        }
+
+        private void ReleaseHubListener()
+        {
+            if (string.IsNullOrEmpty(this.listenerKey))
+                return;
+            TradeSetupHub.RemoveListener(this.listenerKey);
+            this.listenerKey = null;
+        }
+
         private void PollHub()
         {
-            if (!TradeSetupHub.TryPull(ref this.hubSeq, out string command))
+            this.EnsureHubListener();
+            if (!TradeSetupHub.TryPull(this.HubKey, ref this.hubSeq, out string command))
                 return;
 
             this.ReassertMaExitPulse();
+            this.ReassertCloseThroughPulse();
 
             if (command == TradeSetupHub.DrawLinesCommand)
                 this.ApplyDrawLines();
             else if (command == TradeSetupHub.DrawBeCommand)
                 this.ApplyDrawBe();
+            else if (command == TradeSetupHub.DrawCloseThroughCommand)
+                this.ApplyDrawCloseThrough();
             else if (command == TradeSetupHub.ClearLinesCommand)
                 this.ApplyClearLines();
             else if (command == TradeSetupHub.OrientCommand)
@@ -775,7 +940,7 @@ namespace TNTradePanel.Indicator
             int type;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 on = setup.MaExitOn;
                 period = setup.MaPeriod;
                 type = setup.MaType;
@@ -806,8 +971,8 @@ namespace TNTradePanel.Indicator
         {
             this.maExitPulse++;
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.MaExitPulse = this.maExitPulse;
-            TradeSetupHub.NotifyMaExit();
+                this.Hub.MaExitPulse = this.maExitPulse;
+            TradeSetupHub.NotifyMaExit(this.HubKey);
         }
 
         private void ReassertMaExitPulse()
@@ -816,12 +981,75 @@ namespace TNTradePanel.Indicator
                 return;
             bool behind;
             lock (TradeSetupHub.Sync)
-                behind = TradeSetupHub.Current.MaExitPulse < this.maExitPulse;
+                behind = this.Hub.MaExitPulse < this.maExitPulse;
             if (!behind)
                 return;
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.MaExitPulse = this.maExitPulse;
-            TradeSetupHub.NotifyMaExit();
+                this.Hub.MaExitPulse = this.maExitPulse;
+            TradeSetupHub.NotifyMaExit(this.HubKey);
+        }
+
+        /// <summary>
+        /// After the line is armed, each newly finished candle is checked once.
+        /// Long: close at or below the line. Short: close at or above. Wicks do not count.
+        /// </summary>
+        private void CheckCloseThrough()
+        {
+            bool show;
+            double line;
+            lock (TradeSetupHub.Sync)
+            {
+                TradeSetup setup = this.Hub;
+                show = setup.ShowCloseThrough && setup.CloseThrough.HasValue;
+                line = setup.CloseThrough ?? 0;
+            }
+
+            if (!show || this.Count < 2 || this.Symbol == null)
+            {
+                this.closeThroughArmedCount = -1;
+                return;
+            }
+
+            Position position = this.FindOpenPosition();
+            if (position == null)
+                return;
+
+            if (this.closeThroughArmedCount < 0)
+            {
+                this.closeThroughArmedCount = this.Count;
+                return;
+            }
+
+            if (this.Count <= this.closeThroughArmedCount)
+                return;
+
+            this.closeThroughArmedCount = this.Count;
+            double close = this.GetPrice(PriceType.Close, 1);
+            bool through = position.Side == Side.Buy ? close <= line : close >= line;
+            if (through)
+                this.RaiseCloseThrough();
+        }
+
+        private void RaiseCloseThrough()
+        {
+            this.closeThroughPulse++;
+            lock (TradeSetupHub.Sync)
+                this.Hub.CloseThroughPulse = this.closeThroughPulse;
+            TradeSetupHub.NotifyCloseThrough(this.HubKey);
+        }
+
+        private void ReassertCloseThroughPulse()
+        {
+            if (this.closeThroughPulse <= 0)
+                return;
+            bool behind;
+            lock (TradeSetupHub.Sync)
+                behind = this.Hub.CloseThroughPulse < this.closeThroughPulse;
+            if (!behind)
+                return;
+            lock (TradeSetupHub.Sync)
+                this.Hub.CloseThroughPulse = this.closeThroughPulse;
+            TradeSetupHub.NotifyCloseThrough(this.HubKey);
         }
 
         private bool BarTouchesMa(int period, int type)

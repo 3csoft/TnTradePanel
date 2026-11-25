@@ -64,6 +64,27 @@
             btn.innerHTML = on ? 'MA kiszállás: on' : 'MA kiszállás';
         }
 
+        function setCloseThrough(on) {
+            var btn = document.getElementById('closethroughbutton');
+            if (!btn)
+                return;
+            btn.className = on ? 'login100-form-btn closethrough-on' : 'login100-form-btn closethrough-off';
+            btn.innerHTML = on ? 'Átzárás: on' : 'Átzárásos kiszállás';
+        }
+
+        function setOptionalButtons(showBe, showScalp, showMa, showClose) {
+            function row(id, on) {
+                var el = document.getElementById(id);
+                if (!el)
+                    return;
+                el.className = on ? 'row' : 'row hidden';
+            }
+            row('berow', showBe);
+            row('scalprow', showScalp);
+            row('maexitrow', showMa);
+            row('closethroughrow', showClose);
+        }
+
         function setAccountInfo(on) {
             var panel = document.getElementById('accountinfopanel');
             var btn = document.getElementById('accountinfobutton');
@@ -109,6 +130,24 @@
                 btn.innerHTML = 'Lock 1h';
             }
         }
+
+        function setCloseBeUi(value) {
+            var input = document.getElementById('closebepctinput');
+            var btn = document.getElementById('closebebutton');
+            var n = parseInt(value, 10);
+            if (!isFinite(n))
+                n = null;
+            else {
+                if (n < 1)
+                    n = 1;
+                if (n > 100)
+                    n = 100;
+            }
+            if (input && document.activeElement !== input && n !== null && String(input.value) !== String(n))
+                input.value = n;
+            if (btn)
+                btn.innerHTML = n === null ? 'Close % + BE' : ('Close ' + n + '% + BE');
+        }
     </script>
     <style>
         body { margin: 0; }
@@ -117,6 +156,7 @@
             margin: 8px 6px;
             clear: both;
         }
+        .row.hidden { display: none !important; }
         label, .meta, button, input, select { display: block !important; width: 100%; box-sizing: border-box; }
         label { margin-bottom: 4px; }
         button { width: 100%; margin-top: 6px; }
@@ -137,13 +177,21 @@
         }
         .sizemode.off { background: #6a6a6a !important; color: #e8e8e8 !important; }
         .sizemode.on { background: #0a7ea4 !important; color: #ffffff !important; font-weight: 700 !important; }
-        #sizeinput {
+        #sizeinput, #closebepctinput {
             height: 28px;
             padding: 2px 6px;
             font-size: 14px;
             background: #1e1e1e;
             color: #f0f0f0;
             border: 1px solid #5a5a5a;
+        }
+        #closebebutton {
+            background: #0e6b4c !important;
+            color: #ffffff !important;
+            font-weight: 700 !important;
+            font-size: 12px !important;
+            white-space: normal !important;
+            line-height: 1.15 !important;
         }
         .dirbtn.off { background: #6a6a6a !important; color: #e8e8e8 !important; }
         .dirbtn.on-long { background: #1a8a3a !important; color: #ffffff !important; }
@@ -171,6 +219,17 @@
         #maexitbutton.maexit-off { background: #6a6a6a !important; color: #e8e8e8 !important; }
         #maexitbutton.maexit-on {
             background: #c4780a !important;
+            color: #ffffff !important;
+            font-weight: 700 !important;
+        }
+        #closethroughbutton {
+            font-size: 12px !important;
+            white-space: normal !important;
+            line-height: 1.15 !important;
+        }
+        #closethroughbutton.closethrough-off { background: #6a6a6a !important; color: #e8e8e8 !important; }
+        #closethroughbutton.closethrough-on {
+            background: #c46a12 !important;
             color: #ffffff !important;
             font-weight: 700 !important;
         }
@@ -323,16 +382,29 @@
                 <button type="button" id="drawlinesbutton" class="login100-form-btn">Lines</button>
             </div>
             <div class="row">
+                <button type="button" id="enterbutton" class="login100-form-btn">Enter</button>
+            </div>
+            <div class="row" id="berow">
                 <button type="button" id="bebutton" class="login100-form-btn">BE line</button>
             </div>
-            <div class="row">
+            <div class="row" id="scalprow">
                 <button type="button" id="scalpbutton" class="login100-form-btn scalp-off">Scalping: off</button>
             </div>
-            <div class="row">
+            <div class="row" id="maexitrow">
                 <button type="button" id="maexitbutton" class="login100-form-btn maexit-off">MA kiszállás</button>
             </div>
+            <div class="row" id="closethroughrow">
+                <button type="button" id="closethroughbutton" class="login100-form-btn closethrough-off" title="Close Through Line">CT LINE</button>
+            </div>
+           
             <div class="row">
-                <button type="button" id="enterbutton" class="login100-form-btn">Enter</button>
+                <label for="closebepctinput">Close %</label>
+                <input id="closebepctinput" type="number" min="1" max="100" step="1" value="50"
+                    oninput="setCloseBeUi(this.value)" />
+            </div>
+            <div class="row">
+                <button type="button" id="closebebutton" class="login100-form-btn"
+                    title="Market-close this percent of the position, then move the SL line to breakeven">Close 50% + BE</button>
             </div>
             <div class="row">
                 <button type="button" id="panicbutton" class="login100-form-btn">Panic</button>

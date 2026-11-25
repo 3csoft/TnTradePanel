@@ -1,95 +1,183 @@
+using System.Text.RegularExpressions;
+using TradingPlatform.BusinessLayer;
+
 namespace TNTradePanel.Shared
 {
     /// <summary>
     /// Plugin ↔ indicator bus. Quantower loads scripts' Shared DLL in a separate ALC,
     /// so command and setup travel via AppDomain.SetData strings, not static events.
+    /// Each product root (MNQ, MGC, …) has its own slot, so two charts do not share lines or commands.
     /// </summary>
     public static class TradeSetupHub
     {
         public const string DrawLinesCommand = "DrawLines";
         public const string DrawBeCommand = "DrawBe";
+        public const string DrawCloseThroughCommand = "DrawCloseThrough";
         public const string ClearLinesCommand = "ClearLines";
         public const string OrientCommand = "Orient";
         public const string SetupCommand = "Setup";
         public const string ScalpStopCommand = "ScalpStop";
         public const string MaExitCommand = "MaExit";
+        public const string CloseThroughCommand = "CloseThrough";
 
-        private const string SeqKey = "TNTradePanel.Hub.Seq";
-        private const string CmdKey = "TNTradePanel.Hub.Cmd";
-        private const string PayloadKey = "TNTradePanel.Hub.Payload";
-        private const string ListenersKey = "TNTradePanel.Hub.Listeners";
+        private const string KeyPrefix = "TNTradePanel.Hub.";
+        private static readonly Regex ContractSuffix = new Regex(
+            @"^(?<root>[A-Z][A-Z0-9]*?)(?<mon>[FGHJKMNQUVXZ])(?<yr>\d{1,2})$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         public static readonly object Sync = new object();
 
-        public static TradeSetup Current { get; } = new TradeSetup();
+        /// <summary>Per-ALC copy. The other side learns about it only through <see cref="TryPull"/>.</summary>
+        private static readonly Dictionary<string, TradeSetup> Local =
+            new Dictionary<string, TradeSetup>(StringComparer.Ordinal);
 
-        public static int LineListeners
+        /// <summary>
+        /// Product root used as the bus address. MNQ and MNQZ6.CME share a slot; MNQ and MGC do not.
+        /// </summary>
+        public static string KeyFor(Symbol symbol)
         {
-            get => ToInt(AppDomain.CurrentDomain.GetData(ListenersKey));
-            set => AppDomain.CurrentDomain.SetData(ListenersKey, value);
+            if (symbol == null)
+                return "_";
+
+            string name = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(symbol.Name))
+                    name = symbol.Name;
+                else if (!string.IsNullOrWhiteSpace(symbol.Id))
+                    name = symbol.Id;
+            }
+            catch
+            {
+            }
+
+            return RootKey(name);
         }
 
-        public static void AddListener()
+        public static string RootKey(string name)
         {
+            if (string.IsNullOrWhiteSpace(name))
+                return "_";
+
+            string stripped = name.Trim();
+            int dot = stripped.IndexOf('.');
+            if (dot > 0)
+                stripped = stripped.Substring(0, dot);
+            int colon = stripped.IndexOf(':');
+            if (colon > 0)
+                stripped = stripped.Substring(0, colon);
+            int space = stripped.IndexOf(' ');
+            if (space > 0)
+                stripped = stripped.Substring(0, space);
+
+            string compact = stripped.ToUpperInvariant();
+            Match match = ContractSuffix.Match(compact);
+            if (match.Success && match.Groups["root"].Value.Length >= 2)
+                return match.Groups["root"].Value;
+            return compact.Length == 0 ? "_" : compact;
+        }
+
+        public static TradeSetup Get(string symbolKey)
+        {
+            symbolKey = Normalize(symbolKey);
             lock (Sync)
-                LineListeners = LineListeners + 1;
+            {
+                if (!Local.TryGetValue(symbolKey, out TradeSetup setup))
+                {
+                    setup = new TradeSetup();
+                    Local[symbolKey] = setup;
+                }
+
+                return setup;
+            }
         }
 
-        public static void RemoveListener()
+        public static int ListenerCount(string symbolKey)
         {
-            lock (Sync)
-                LineListeners = Math.Max(0, LineListeners - 1);
+            return ToInt(AppDomain.CurrentDomain.GetData(Slot(symbolKey, "Listeners")));
         }
 
-        public static void RequestDrawLines() => Post(DrawLinesCommand);
+        public static void AddListener(string symbolKey)
+        {
+            symbolKey = Normalize(symbolKey);
+            lock (Sync)
+                AppDomain.CurrentDomain.SetData(Slot(symbolKey, "Listeners"), ListenerCount(symbolKey) + 1);
+        }
 
-        public static void RequestDrawBe() => Post(DrawBeCommand);
+        public static void RemoveListener(string symbolKey)
+        {
+            symbolKey = Normalize(symbolKey);
+            lock (Sync)
+                AppDomain.CurrentDomain.SetData(Slot(symbolKey, "Listeners"), Math.Max(0, ListenerCount(symbolKey) - 1));
+        }
 
-        public static void RequestClearLines() => Post(ClearLinesCommand);
+        public static void RequestDrawLines(string symbolKey) => Post(symbolKey, DrawLinesCommand);
 
-        public static void RequestOrient() => Post(OrientCommand);
+        public static void RequestDrawBe(string symbolKey) => Post(symbolKey, DrawBeCommand);
 
-        public static void NotifySetupChanged() => Post(SetupCommand);
+        public static void RequestDrawCloseThrough(string symbolKey) => Post(symbolKey, DrawCloseThroughCommand);
+
+        public static void RequestClearLines(string symbolKey) => Post(symbolKey, ClearLinesCommand);
+
+        public static void RequestOrient(string symbolKey) => Post(symbolKey, OrientCommand);
+
+        public static void NotifySetupChanged(string symbolKey) => Post(symbolKey, SetupCommand);
 
         /// <summary>Setup change caused by the scalping trail (SL moved).</summary>
-        public static void NotifyScalpStop() => Post(ScalpStopCommand);
+        public static void NotifyScalpStop(string symbolKey) => Post(symbolKey, ScalpStopCommand);
 
         /// <summary>Chart price has just touched the configured MA.</summary>
-        public static void NotifyMaExit() => Post(MaExitCommand);
+        public static void NotifyMaExit(string symbolKey) => Post(symbolKey, MaExitCommand);
 
-        public static bool TryPull(ref int lastSeq, out string command)
+        /// <summary>A finished candle closed beyond the close-through line.</summary>
+        public static void NotifyCloseThrough(string symbolKey) => Post(symbolKey, CloseThroughCommand);
+
+        public static bool TryPull(string symbolKey, ref int lastSeq, out string command)
         {
+            symbolKey = Normalize(symbolKey);
             command = null;
             int seq;
             string payload;
             lock (Sync)
             {
-                seq = ToInt(AppDomain.CurrentDomain.GetData(SeqKey));
+                seq = ToInt(AppDomain.CurrentDomain.GetData(Slot(symbolKey, "Seq")));
                 if (seq == lastSeq)
                     return false;
-                command = AppDomain.CurrentDomain.GetData(CmdKey) as string;
-                payload = AppDomain.CurrentDomain.GetData(PayloadKey) as string;
+                command = AppDomain.CurrentDomain.GetData(Slot(symbolKey, "Cmd")) as string;
+                payload = AppDomain.CurrentDomain.GetData(Slot(symbolKey, "Payload")) as string;
                 lastSeq = seq;
             }
 
             TradeSetup parsed = Parse(payload);
             lock (Sync)
-                Copy(parsed, Current);
+                Copy(parsed, Get(symbolKey));
             return true;
         }
 
-        private static void Post(string command)
+        private static void Post(string symbolKey, string command)
         {
+            symbolKey = Normalize(symbolKey);
             string payload;
             lock (Sync)
-                payload = Format(Current);
+                payload = Format(Get(symbolKey));
 
             lock (Sync)
             {
-                AppDomain.CurrentDomain.SetData(PayloadKey, payload);
-                AppDomain.CurrentDomain.SetData(CmdKey, command ?? SetupCommand);
-                AppDomain.CurrentDomain.SetData(SeqKey, ToInt(AppDomain.CurrentDomain.GetData(SeqKey)) + 1);
+                AppDomain.CurrentDomain.SetData(Slot(symbolKey, "Payload"), payload);
+                AppDomain.CurrentDomain.SetData(Slot(symbolKey, "Cmd"), command ?? SetupCommand);
+                string seqKey = Slot(symbolKey, "Seq");
+                AppDomain.CurrentDomain.SetData(seqKey, ToInt(AppDomain.CurrentDomain.GetData(seqKey)) + 1);
             }
+        }
+
+        private static string Slot(string symbolKey, string part)
+        {
+            return KeyPrefix + Normalize(symbolKey) + "." + part;
+        }
+
+        private static string Normalize(string symbolKey)
+        {
+            return string.IsNullOrWhiteSpace(symbolKey) ? "_" : symbolKey;
         }
 
         private static void Copy(TradeSetup from, TradeSetup to)
@@ -103,15 +191,18 @@ namespace TNTradePanel.Shared
             to.StopLoss = from.StopLoss;
             to.TakeProfit = from.TakeProfit;
             to.BreakEven = from.BreakEven;
+            to.CloseThrough = from.CloseThrough;
             to.ShowEntry = from.ShowEntry;
             to.ShowStop = from.ShowStop;
             to.ShowTakeProfit = from.ShowTakeProfit;
             to.ShowBreakEven = from.ShowBreakEven;
+            to.ShowCloseThrough = from.ShowCloseThrough;
             to.UseEntryLine = from.UseEntryLine;
             to.EntryColorArgb = from.EntryColorArgb;
             to.StopColorArgb = from.StopColorArgb;
             to.TakeProfitColorArgb = from.TakeProfitColorArgb;
             to.BreakEvenColorArgb = from.BreakEvenColorArgb;
+            to.CloseThroughColorArgb = from.CloseThroughColorArgb;
             to.LineWidth = from.LineWidth;
             to.LineStyle = from.LineStyle;
             to.StopLocked = from.StopLocked;
@@ -125,6 +216,8 @@ namespace TNTradePanel.Shared
             to.MaType = from.MaType;
             to.MaPeriod = from.MaPeriod;
             to.MaExitPulse = from.MaExitPulse;
+            to.CloseThroughOffsetTicks = from.CloseThroughOffsetTicks;
+            to.CloseThroughPulse = from.CloseThroughPulse;
         }
 
         private static string Format(TradeSetup setup)
@@ -139,15 +232,18 @@ namespace TNTradePanel.Shared
                 "S=" + FormatNum(setup.StopLoss),
                 "T=" + FormatNum(setup.TakeProfit),
                 "B=" + FormatNum(setup.BreakEven),
+                "Z=" + FormatNum(setup.CloseThrough),
                 "sE=" + (setup.ShowEntry ? "1" : "0"),
                 "sS=" + (setup.ShowStop ? "1" : "0"),
                 "sT=" + (setup.ShowTakeProfit ? "1" : "0"),
                 "sB=" + (setup.ShowBreakEven ? "1" : "0"),
+                "sZ=" + (setup.ShowCloseThrough ? "1" : "0"),
                 "uE=" + (setup.UseEntryLine ? "1" : "0"),
                 "cE=" + setup.EntryColorArgb.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "cS=" + setup.StopColorArgb.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "cT=" + setup.TakeProfitColorArgb.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "cB=" + setup.BreakEvenColorArgb.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "cZ=" + setup.CloseThroughColorArgb.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "w=" + setup.LineWidth.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "ls=" + setup.LineStyle.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "lk=" + (setup.StopLocked ? "1" : "0"),
@@ -160,7 +256,9 @@ namespace TNTradePanel.Shared
                 "mx=" + (setup.MaExitOn ? "1" : "0"),
                 "mt=" + setup.MaType.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "mp=" + setup.MaPeriod.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "mq=" + setup.MaExitPulse.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                "mq=" + setup.MaExitPulse.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "zo=" + setup.CloseThroughOffsetTicks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "zq=" + setup.CloseThroughPulse.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         private static TradeSetup Parse(string payload)
@@ -201,6 +299,9 @@ namespace TNTradePanel.Shared
                     case "B":
                         setup.BreakEven = ParseNum(value);
                         break;
+                    case "Z":
+                        setup.CloseThrough = ParseNum(value);
+                        break;
                     case "sE":
                         setup.ShowEntry = value == "1";
                         break;
@@ -212,6 +313,9 @@ namespace TNTradePanel.Shared
                         break;
                     case "sB":
                         setup.ShowBreakEven = value == "1";
+                        break;
+                    case "sZ":
+                        setup.ShowCloseThrough = value == "1";
                         break;
                     case "uE":
                         setup.UseEntryLine = value == "1";
@@ -231,6 +335,10 @@ namespace TNTradePanel.Shared
                     case "cB":
                         if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int cb))
                             setup.BreakEvenColorArgb = cb;
+                        break;
+                    case "cZ":
+                        if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int cz))
+                            setup.CloseThroughColorArgb = cz;
                         break;
                     case "w":
                         if (float.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float width))
@@ -278,6 +386,14 @@ namespace TNTradePanel.Shared
                     case "mq":
                         if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int maPulse))
                             setup.MaExitPulse = Math.Max(0, maPulse);
+                        break;
+                    case "zo":
+                        if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int zOff))
+                            setup.CloseThroughOffsetTicks = Math.Max(0, zOff);
+                        break;
+                    case "zq":
+                        if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int zPulse))
+                            setup.CloseThroughPulse = Math.Max(0, zPulse);
                         break;
                 }
             }

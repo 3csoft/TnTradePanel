@@ -17,17 +17,21 @@ namespace TNTradePanel.Shared
         public double? StopLoss { get; set; }
         public double? TakeProfit { get; set; }
         public double? BreakEven { get; set; }
+        /// <summary>Close-through exit. A finished candle close beyond this price flattens; a wick does not.</summary>
+        public double? CloseThrough { get; set; }
 
         public bool ShowEntry { get; set; }
         public bool ShowStop { get; set; }
         public bool ShowTakeProfit { get; set; }
         public bool ShowBreakEven { get; set; }
+        public bool ShowCloseThrough { get; set; }
         public bool UseEntryLine { get; set; } = true;
 
         public int EntryColorArgb { get; set; } = unchecked((int)0xDC28A046);
         public int StopColorArgb { get; set; } = unchecked((int)0xDCC82828);
         public int TakeProfitColorArgb { get; set; } = unchecked((int)0xDCDC50A0);
         public int BreakEvenColorArgb { get; set; } = unchecked((int)0xDC8C3CC8);
+        public int CloseThroughColorArgb { get; set; } = unchecked((int)0xDCE07814);
         public float LineWidth { get; set; } = 1.5f;
         /// <summary>0 Solid, 1 Dash, 2 Dot, 3 DashDot, 4 DashDotDot</summary>
         public int LineStyle { get; set; }
@@ -57,6 +61,10 @@ namespace TNTradePanel.Shared
         public int MaPeriod { get; set; } = 20;
         /// <summary>Increments on each new MA touch so a later setup post cannot drop the exit.</summary>
         public int MaExitPulse { get; set; }
+        /// <summary>Ticks from the SL toward the price when the close-through line is first placed.</summary>
+        public int CloseThroughOffsetTicks { get; set; } = 4;
+        /// <summary>Increments when a finished candle closes beyond the close-through line.</summary>
+        public int CloseThroughPulse { get; set; }
 
         /// <summary>Use Entry line price only when the line is actually visible (cleared after entry).</summary>
         public bool HasEntryLine =>
@@ -66,7 +74,7 @@ namespace TNTradePanel.Shared
             Entry.HasValue && StopLoss.HasValue && Entry.Value != StopLoss.Value;
 
         public bool LinesVisible =>
-            this.ShowEntry || this.ShowStop || this.ShowTakeProfit || this.ShowBreakEven;
+            this.ShowEntry || this.ShowStop || this.ShowTakeProfit || this.ShowBreakEven || this.ShowCloseThrough;
 
         public int Direction
         {
@@ -93,10 +101,12 @@ namespace TNTradePanel.Shared
             this.ShowStop = false;
             this.ShowTakeProfit = false;
             this.ShowBreakEven = false;
+            this.ShowCloseThrough = false;
             this.Entry = null;
             this.StopLoss = null;
             this.TakeProfit = null;
             this.BreakEven = null;
+            this.CloseThrough = null;
             this.StopLocked = false;
             this.LockedStopFloor = null;
             this.LockedStopTicks = 0;

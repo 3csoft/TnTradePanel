@@ -31,14 +31,26 @@ namespace TNTradePanel.Plugin
         private bool accountInfoOpen;
         private bool scalpingOn;
         private bool maExitOn;
+        private bool showScalpButton = true;
+        private bool showBeButton = true;
+        private bool showMaExitButton = true;
+        private bool showCloseThroughButton = true;
         private int maPeriod = 20;
         private int maType;
         private int lastMaExitPulse;
+        private int closeThroughOffsetTicks = 4;
+        private int lastCloseThroughPulse;
         private bool? lastGhostWarnVisible;
         private int hubSeq;
         private int nextDrawDirection = 1;
         private double? lastAppliedBreakEven;
         private int beOffsetTicks = 4;
+        private int closeBePct = 50;
+        private bool closeBeBusy;
+        /// <summary>Blocks a second close and trade-management partials until this fill reduces the quantity.</summary>
+        private bool closeBeAwaitingFill;
+        private double closeBeQtyBefore;
+        private DateTime closeBeSentUtc;
         private System.Threading.Timer pollTimer;
 
         private double lossLimitUsd = 100;
@@ -48,6 +60,8 @@ namespace TNTradePanel.Plugin
         private double dailyMaxLossUsd;
         private int maxOpenContracts = 10;
         private bool tradeManagementOn;
+        /// <summary>0 = program closes TP1/TP2 while the trade runs. 1 = place limit orders at entry.</summary>
+        private int partialExitMode;
         private double beAfterPct = 100;
         private double partial1LevelPct = 100;
         private double partial1ClosePct = 50;
@@ -60,6 +74,8 @@ namespace TNTradePanel.Plugin
         private bool mgmtBeDone;
         private bool mgmtPartial1Done;
         private bool mgmtPartial2Done;
+        /// <summary>True when this armed trade placed TP1/TP2 as limits, so the poller must not also market-close them.</summary>
+        private bool mgmtPartialsAsLimits;
         private bool mgmtBusy;
         /// <summary>True after a partial order is sent, until the open quantity actually drops.</summary>
         private bool mgmtAwaitingFill;
@@ -95,16 +111,39 @@ namespace TNTradePanel.Plugin
         private Color stopLineColor = Color.FromArgb(220, 200, 40, 40);
         private Color takeProfitLineColor = Color.FromArgb(220, 220, 80, 160);
         private Color breakEvenLineColor = Color.FromArgb(220, 140, 60, 200);
+        private Color closeThroughLineColor = Color.FromArgb(220, 224, 120, 20);
         private int lineWidth = 2;
         private int lineStyle;
+
+        /// <summary>Bus address for this panel. MNQ and MGC do not share it.</summary>
+        private string HubKey => TradeSetupHub.KeyFor(this.currentSymbol);
+
+        private TradeSetup Hub => TradeSetupHub.Get(this.HubKey);
 
         public override Symbol CurrentSymbol
         {
             get => this.currentSymbol;
             set
             {
+                string previousKey = TradeSetupHub.KeyFor(this.currentSymbol);
                 this.UnsubscribeSymbol();
                 this.currentSymbol = value;
+                if (!string.Equals(previousKey, this.HubKey, StringComparison.Ordinal))
+                {
+                    this.hubSeq = -1;
+                    // Take the chart's existing lines before this panel publishes its own colors.
+                    // Otherwise an empty local setup would overwrite the other instrument's slot
+                    // — or this symbol's lines already drawn by its indicator.
+                    TradeSetupHub.TryPull(this.HubKey, ref this.hubSeq, out _);
+                    lock (TradeSetupHub.Sync)
+                    {
+                        this.lastMaExitPulse = this.Hub.MaExitPulse;
+                        this.lastCloseThroughPulse = this.Hub.CloseThroughPulse;
+                        this.beArmed = this.Hub.ShowBreakEven && this.Hub.BreakEven.HasValue;
+                    }
+
+                    this.PublishVisualSettings();
+                }
                 this.SubscribeSymbol();
                 this.RefreshLinkedLabels();
                 this.RefreshQtyUi();
@@ -157,13 +196,33 @@ namespace TNTradePanel.Plugin
             };
         }
 
-        public override Size DefaultSize => new Size(180, 1140);
+        public override Size DefaultSize => new Size(180, 1280);
 
         public override IList<SettingItem> Settings
         {
             get
             {
                 IList<SettingItem> result = base.Settings;
+                result.Add(new SettingItemBoolean("ShowScalpButton", this.showScalpButton)
+                {
+                    Text = "Show button: Scalping on/off",
+                    SortIndex = 1
+                });
+                result.Add(new SettingItemBoolean("ShowBeButton", this.showBeButton)
+                {
+                    Text = "Show button: BE line",
+                    SortIndex = 2
+                });
+                result.Add(new SettingItemBoolean("ShowMaExitButton", this.showMaExitButton)
+                {
+                    Text = "Show button: MA kiszállás",
+                    SortIndex = 3
+                });
+                result.Add(new SettingItemBoolean("ShowCloseThroughButton", this.showCloseThroughButton)
+                {
+                    Text = "Show button: Átzárásos kiszállás",
+                    SortIndex = 4
+                });
                 result.Add(new SettingItemSelectorLocalized("SizeMode",
                     new SelectItem("", this.fixedContractsMode ? 1 : 0),
                     new List<SelectItem>
@@ -197,6 +256,13 @@ namespace TNTradePanel.Plugin
                     SortIndex = 12,
                     Minimum = 0,
                     Maximum = 200
+                });
+                result.Add(new SettingItemInteger("CloseBePct", this.closeBePct)
+                {
+                    Text = "Close % + BE button (percent of open qty, ceil)",
+                    SortIndex = 19,
+                    Minimum = 1,
+                    Maximum = 100
                 });
                 result.Add(new SettingItemBoolean("AllowMinOneContract", this.allowMinOneContract)
                 {
@@ -237,10 +303,28 @@ namespace TNTradePanel.Plugin
                     Minimum = 2,
                     Maximum = 500
                 });
+                result.Add(new SettingItemInteger("CloseThroughOffsetTicks", this.closeThroughOffsetTicks)
+                {
+                    Text = "Close-through line: ticks inside SL (toward price, 0 = on the SL)",
+                    SortIndex = 18,
+                    Minimum = 0,
+                    Maximum = 500
+                });
                 result.Add(new SettingItemBoolean("TradeManagementOn", this.tradeManagementOn)
                 {
                     Text = "Partial close & trade management",
                     SortIndex = 40
+                });
+                result.Add(new SettingItemSelectorLocalized("PartialExitMode",
+                    new SelectItem("", this.partialExitMode),
+                    new List<SelectItem>
+                    {
+                        new SelectItem("Program closes", 0),
+                        new SelectItem("Limit orders at entry", 1)
+                    })
+                {
+                    Text = "TP1 / TP2 exit",
+                    SortIndex = 46
                 });
                 result.Add(new SettingItemDouble("BeAfterPct", this.beAfterPct)
                 {
@@ -307,6 +391,11 @@ namespace TNTradePanel.Plugin
                     Text = "BE line color",
                     SortIndex = 23
                 });
+                result.Add(new SettingItemColor("CloseThroughLineColor", this.closeThroughLineColor)
+                {
+                    Text = "Close-through line color",
+                    SortIndex = 24
+                });
                 result.Add(new SettingItemInteger("LineWidth", this.lineWidth)
                 {
                     Text = "Line width",
@@ -333,6 +422,22 @@ namespace TNTradePanel.Plugin
             set
             {
                 base.Settings = value;
+                if (value.GetItemByPath("ShowScalpButton") is SettingItemBoolean scalpBtn)
+                    this.showScalpButton = (bool)scalpBtn.Value;
+                else if (value.TryGetValue("ShowScalpButton", out bool showScalp))
+                    this.showScalpButton = showScalp;
+                if (value.GetItemByPath("ShowBeButton") is SettingItemBoolean beBtn)
+                    this.showBeButton = (bool)beBtn.Value;
+                else if (value.TryGetValue("ShowBeButton", out bool showBe))
+                    this.showBeButton = showBe;
+                if (value.GetItemByPath("ShowMaExitButton") is SettingItemBoolean maBtn)
+                    this.showMaExitButton = (bool)maBtn.Value;
+                else if (value.TryGetValue("ShowMaExitButton", out bool showMa))
+                    this.showMaExitButton = showMa;
+                if (value.GetItemByPath("ShowCloseThroughButton") is SettingItemBoolean closeBtn)
+                    this.showCloseThroughButton = (bool)closeBtn.Value;
+                else if (value.TryGetValue("ShowCloseThroughButton", out bool showCloseThrough))
+                    this.showCloseThroughButton = showCloseThrough;
                 if (value.TryGetValue("SizeMode", out int sizeMode))
                     this.fixedContractsMode = sizeMode == 1;
                 if (value.TryGetValue("LossLimitUsd", out double limit) && limit > 0)
@@ -341,6 +446,8 @@ namespace TNTradePanel.Plugin
                     this.fixedContracts = fixedQty;
                 if (value.TryGetValue("BeOffsetTicks", out int beTicks) && beTicks >= 0)
                     this.beOffsetTicks = beTicks;
+                if (value.TryGetValue("CloseBePct", out int closeBe) && closeBe >= 1)
+                    this.closeBePct = Math.Min(100, closeBe);
                 if (value.TryGetValue("AllowMinOneContract", out bool allowMinOne))
                     this.allowMinOneContract = allowMinOne;
                 if (value.TryGetValue("DailyMaxLossUsd", out double dailyMax) && dailyMax >= 0)
@@ -351,6 +458,8 @@ namespace TNTradePanel.Plugin
                     this.maType = maKind == 1 ? 1 : 0;
                 if (value.TryGetValue("MaPeriod", out int maLen) && maLen >= 2)
                     this.maPeriod = Math.Min(500, maLen);
+                if (value.TryGetValue("CloseThroughOffsetTicks", out int zTicks) && zTicks >= 0)
+                    this.closeThroughOffsetTicks = Math.Min(500, zTicks);
                 bool wasTmOn = this.tradeManagementOn;
                 if (value.GetItemByPath("TradeManagementOn") is SettingItemBoolean tmItem)
                     this.tradeManagementOn = (bool)tmItem.Value;
@@ -366,6 +475,8 @@ namespace TNTradePanel.Plugin
                     this.partial2LevelPct = p2Level;
                 if (value.TryGetValue("Partial2ClosePct", out double p2Close) && p2Close > 0)
                     this.partial2ClosePct = Math.Min(100, p2Close);
+                if (value.TryGetValue("PartialExitMode", out int exitMode))
+                    this.partialExitMode = exitMode == 1 ? 1 : 0;
                 if (value.GetItemByPath("EntryLineColor") is SettingItemColor entryColor)
                     this.entryLineColor = (Color)entryColor.Value;
                 if (value.GetItemByPath("StopLineColor") is SettingItemColor stopColor)
@@ -374,13 +485,17 @@ namespace TNTradePanel.Plugin
                     this.takeProfitLineColor = (Color)tpColor.Value;
                 if (value.GetItemByPath("BreakEvenLineColor") is SettingItemColor beColor)
                     this.breakEvenLineColor = (Color)beColor.Value;
+                if (value.GetItemByPath("CloseThroughLineColor") is SettingItemColor zColor)
+                    this.closeThroughLineColor = (Color)zColor.Value;
                 if (value.TryGetValue("LineWidth", out int width) && width > 0)
                     this.lineWidth = width;
                 if (value.TryGetValue("LineStyle", out int style))
                     this.lineStyle = style;
 
                 this.PublishVisualSettings();
+                this.RefreshOptionalButtons();
                 this.RefreshSizeUi();
+                this.RefreshCloseBeUi();
                 this.RefreshQtyUi();
                 // Turning TM on with an already-open position: arm from current avg entry ↔ SL.
                 if (this.tradeManagementOn && !wasTmOn)
@@ -406,7 +521,11 @@ namespace TNTradePanel.Plugin
             this.Window.Browser.AddEventHandler("bebutton", "onclick", this.OnBeClick);
             this.Window.Browser.AddEventHandler("scalpbutton", "onclick", this.OnScalpClick);
             this.Window.Browser.AddEventHandler("maexitbutton", "onclick", this.OnMaExitClick);
+            this.Window.Browser.AddEventHandler("closethroughbutton", "onclick", this.OnCloseThroughClick);
             this.Window.Browser.AddEventHandler("enterbutton", "onclick", this.OnEnterClick);
+            this.Window.Browser.AddEventHandler("closebepctinput", "oninput", this.OnCloseBePctChanged);
+            this.Window.Browser.AddEventHandler("closebepctinput", "onchange", this.OnCloseBePctChanged);
+            this.Window.Browser.AddEventHandler("closebebutton", "onclick", this.OnCloseBeClick);
             this.Window.Browser.AddEventHandler("panicbutton", "onclick", this.OnPanicClick);
             this.Window.Browser.AddEventHandler("accountinfobutton", "onclick", this.OnAccountInfoToggle);
             this.Window.Browser.AddEventHandler("lock1hbutton", "onclick", this.OnLock1hClick);
@@ -416,7 +535,9 @@ namespace TNTradePanel.Plugin
             this.pollTimer = new System.Threading.Timer(_ => this.PollHub(), null, 250, 250);
 
             this.PublishVisualSettings();
+            this.RefreshOptionalButtons();
             this.RefreshSizeUi();
+            this.RefreshCloseBeUi();
             this.RefreshLinkedLabels();
             this.RefreshEntryToggleUi();
             this.RefreshDirectionUi();
@@ -880,13 +1001,13 @@ namespace TNTradePanel.Plugin
 
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.UseEntryLine = this.entryCheckOn;
-                TradeSetupHub.Current.DrawDirection = this.nextDrawDirection >= 0 ? 1 : -1;
+                this.Hub.UseEntryLine = this.entryCheckOn;
+                this.Hub.DrawDirection = this.nextDrawDirection >= 0 ? 1 : -1;
             }
 
-            TradeSetupHub.RequestDrawLines();
+            TradeSetupHub.RequestDrawLines(this.HubKey);
 
-            if (TradeSetupHub.LineListeners <= 0)
+            if (TradeSetupHub.ListenerCount(this.HubKey) <= 0)
             {
                 this.SetStatus("No indicator on the chart. Add: TN Trade Panel Lines.");
                 return;
@@ -894,7 +1015,7 @@ namespace TNTradePanel.Plugin
 
             bool extras;
             lock (TradeSetupHub.Sync)
-                extras = TradeSetupHub.Current.ShowEntry || TradeSetupHub.Current.ShowTakeProfit;
+                extras = this.Hub.ShowEntry || this.Hub.ShowTakeProfit;
 
             if (extras)
                 this.SetStatus(open != null
@@ -939,14 +1060,14 @@ namespace TNTradePanel.Plugin
             bool extras;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.DrawDirection = direction;
-                extras = TradeSetupHub.Current.ShowEntry || TradeSetupHub.Current.ShowTakeProfit;
+                this.Hub.DrawDirection = direction;
+                extras = this.Hub.ShowEntry || this.Hub.ShowTakeProfit;
             }
 
             this.RefreshDirectionUi();
             if (extras)
             {
-                TradeSetupHub.RequestOrient();
+                TradeSetupHub.RequestOrient(this.HubKey);
                 this.SetStatus(direction > 0 ? "Direction: LONG (lines flipped)." : "Direction: SHORT (lines flipped).");
             }
             else
@@ -963,12 +1084,23 @@ namespace TNTradePanel.Plugin
             bool beVisible;
             lock (TradeSetupHub.Sync)
             {
-                extras = TradeSetupHub.Current.ShowEntry || TradeSetupHub.Current.ShowTakeProfit;
-                beVisible = TradeSetupHub.Current.ShowBreakEven && TradeSetupHub.Current.BreakEven.HasValue;
+                extras = this.Hub.ShowEntry || this.Hub.ShowTakeProfit;
+                beVisible = this.Hub.ShowBreakEven && this.Hub.BreakEven.HasValue;
             }
 
             this.Window.Browser.UpdateHtml("drawlinesbutton", HtmlAction.SetInnerHtml, extras ? "Lines: off" : "Lines");
             this.Window.Browser.UpdateHtml("bebutton", HtmlAction.SetInnerHtml, beVisible ? "BE line: off" : "BE line");
+            bool closeThrough;
+            lock (TradeSetupHub.Sync)
+                closeThrough = this.Hub.ShowCloseThrough && this.Hub.CloseThrough.HasValue;
+            try
+            {
+                this.Window.Browser.UpdateHtml(string.Empty, HtmlAction.InvokeJs,
+                    closeThrough ? "setCloseThrough(true)" : "setCloseThrough(false)");
+            }
+            catch
+            {
+            }
         }
 
         private void RefreshDirectionUi()
@@ -998,7 +1130,7 @@ namespace TNTradePanel.Plugin
             bool placed = false;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 setup.UseEntryLine = this.entryCheckOn;
                 linesOut = setup.ShowStop || setup.ShowTakeProfit;
 
@@ -1020,7 +1152,7 @@ namespace TNTradePanel.Plugin
             }
 
             if (linesOut)
-                TradeSetupHub.NotifySetupChanged();
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
 
             this.RefreshEntryToggleUi();
             this.RefreshDrawButtonUi();
@@ -1052,7 +1184,7 @@ namespace TNTradePanel.Plugin
                 return;
             }
 
-            if (TradeSetupHub.LineListeners <= 0)
+            if (TradeSetupHub.ListenerCount(this.HubKey) <= 0)
             {
                 this.SetStatus("No indicator on the chart. Add: TN Trade Panel Lines.");
                 return;
@@ -1060,9 +1192,9 @@ namespace TNTradePanel.Plugin
 
             bool wasVisible;
             lock (TradeSetupHub.Sync)
-                wasVisible = TradeSetupHub.Current.ShowBreakEven && TradeSetupHub.Current.BreakEven.HasValue;
+                wasVisible = this.Hub.ShowBreakEven && this.Hub.BreakEven.HasValue;
 
-            TradeSetupHub.RequestDrawBe();
+            TradeSetupHub.RequestDrawBe(this.HubKey);
             this.lastAppliedBreakEven = null;
 
             if (wasVisible)
@@ -1077,6 +1209,44 @@ namespace TNTradePanel.Plugin
                 + this.beOffsetTicks + " ticks.");
         }
 
+        private void OnCloseThroughClick(string elementId, object args)
+        {
+            if (TradeSetupHub.ListenerCount(this.HubKey) <= 0)
+            {
+                this.SetStatus("No indicator on the chart. Add: TN Trade Panel Lines.");
+                return;
+            }
+
+            bool wasVisible;
+            bool hasStop;
+            lock (TradeSetupHub.Sync)
+            {
+                wasVisible = this.Hub.ShowCloseThrough && this.Hub.CloseThrough.HasValue;
+                hasStop = this.Hub.ShowStop && this.Hub.StopLoss.HasValue;
+                this.Hub.CloseThroughOffsetTicks = this.closeThroughOffsetTicks;
+            }
+
+            if (!wasVisible && this.FindPosition() == null)
+            {
+                this.SetStatus("Close-through exit needs an open position.");
+                return;
+            }
+
+            if (!wasVisible && !hasStop)
+            {
+                this.SetStatus("Close-through exit needs the SL line.");
+                return;
+            }
+
+            TradeSetupHub.RequestDrawCloseThrough(this.HubKey);
+            this.RefreshDrawButtonUi();
+            if (wasVisible)
+                this.SetStatus("Close-through line removed.");
+            else
+                this.SetStatus("Close-through line placed "
+                    + this.closeThroughOffsetTicks + " ticks inside the SL. Drag it. A candle close beyond it flattens; a wick does not.");
+        }
+
         private void OnScalpClick(string elementId, object args)
         {
             this.scalpingOn = !this.scalpingOn;
@@ -1085,7 +1255,7 @@ namespace TNTradePanel.Plugin
 
             if (!this.scalpingOn)
                 this.SetStatus("Scalping: off — SL trailing stopped.");
-            else if (TradeSetupHub.LineListeners <= 0)
+            else if (TradeSetupHub.ListenerCount(this.HubKey) <= 0)
                 this.SetStatus("Scalping: on — but no indicator on the chart. Add: TN Trade Panel Lines.");
             else
                 this.SetStatus("Scalping: on — in profit, SL trails below broken red candles (above green for short) − "
@@ -1103,7 +1273,7 @@ namespace TNTradePanel.Plugin
             string kind = this.maType == 1 ? "EMA" : "SMA";
             if (!this.maExitOn)
                 this.SetStatus("MA exit: off.");
-            else if (TradeSetupHub.LineListeners <= 0)
+            else if (TradeSetupHub.ListenerCount(this.HubKey) <= 0)
                 this.SetStatus("MA exit: on — but no indicator on the chart. Add: TN Trade Panel Lines.");
             else
                 this.SetStatus("MA exit: on — flattens the account when price touches the chart "
@@ -1116,6 +1286,22 @@ namespace TNTradePanel.Plugin
             {
                 this.Window.Browser.UpdateHtml(string.Empty, HtmlAction.InvokeJs,
                     this.maExitOn ? "setMaExit(true)" : "setMaExit(false)");
+            }
+            catch
+            {
+            }
+        }
+
+        private void RefreshOptionalButtons()
+        {
+            try
+            {
+                string js = "setOptionalButtons("
+                    + (this.showBeButton ? "true" : "false") + ","
+                    + (this.showScalpButton ? "true" : "false") + ","
+                    + (this.showMaExitButton ? "true" : "false") + ","
+                    + (this.showCloseThroughButton ? "true" : "false") + ")";
+                this.Window.Browser.UpdateHtml(string.Empty, HtmlAction.InvokeJs, js);
             }
             catch
             {
@@ -1158,6 +1344,60 @@ namespace TNTradePanel.Plugin
         {
             string error = this.TryPanic();
             this.SetStatus(error ?? "Panic: positions and pendings closed.");
+        }
+
+        private void OnCloseBePctChanged(string elementId, object args)
+        {
+            this.CommitCloseBePct();
+            this.RefreshCloseBeUi();
+        }
+
+        private void OnCloseBeClick(string elementId, object args)
+        {
+            if (this.closeBeBusy)
+                return;
+            if (!this.CommitCloseBePct())
+                this.RefreshCloseBeUi();
+            this.ReleaseCloseBeLatchIfFilled();
+            if (this.closeBeAwaitingFill)
+            {
+                this.SetStatus("Close % + BE already sent — waiting for the fill.");
+                return;
+            }
+
+            this.SetStatus(this.TryClosePartialAndMoveBe());
+        }
+
+        private bool CommitCloseBePct()
+        {
+            try
+            {
+                NativeJavascriptResponse response = this.Window.Browser.GetHtmlValue("closebepctinput", HtmlGetValueAction.GetProperty, "value");
+                if (!TryParsePositive(response?.Result?.ToString(), out double value))
+                    return false;
+                if (value < 1)
+                    value = 1;
+                if (value > 100)
+                    value = 100;
+                this.closeBePct = (int)Math.Round(value);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void RefreshCloseBeUi()
+        {
+            try
+            {
+                string value = this.closeBePct.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                this.Window.Browser.UpdateHtml(string.Empty, HtmlAction.InvokeJs, "setCloseBeUi('" + value + "')");
+            }
+            catch
+            {
+            }
         }
 
         private void OnLock1hClick(string elementId, object args)
@@ -1250,32 +1490,46 @@ namespace TNTradePanel.Plugin
                 this.RefreshLimitUi();
                 this.RefreshLockOutUi(force: false);
                 this.RefreshLock1hUi(force: false);
-                if (!TradeSetupHub.TryPull(ref this.hubSeq, out string command))
+                bool pulled = TradeSetupHub.TryPull(this.HubKey, ref this.hubSeq, out string command);
+                this.EnforceFixedLossStop();
+                if (!pulled)
                     return;
                 bool scalpStale;
                 bool maExitNow = false;
+                bool closeThroughNow = false;
                 double? stop;
                 lock (TradeSetupHub.Sync)
                 {
-                    this.beArmed = TradeSetupHub.Current.ShowBreakEven && TradeSetupHub.Current.BreakEven.HasValue;
+                    this.beArmed = this.Hub.ShowBreakEven && this.Hub.BreakEven.HasValue;
                     // A payload posted by the indicator before it saw a toggle carries the old value.
-                    scalpStale = TradeSetupHub.Current.ScalpingOn != this.scalpingOn
-                        || TradeSetupHub.Current.ScalpOffsetTicks != this.beOffsetTicks
-                        || TradeSetupHub.Current.MaExitOn != this.maExitOn
-                        || TradeSetupHub.Current.MaType != this.maType
-                        || TradeSetupHub.Current.MaPeriod != this.maPeriod;
-                    stop = TradeSetupHub.Current.StopLoss;
-                    int pulse = TradeSetupHub.Current.MaExitPulse;
+                    scalpStale = this.Hub.ScalpingOn != this.scalpingOn
+                        || this.Hub.ScalpOffsetTicks != this.beOffsetTicks
+                        || this.Hub.MaExitOn != this.maExitOn
+                        || this.Hub.MaType != this.maType
+                        || this.Hub.MaPeriod != this.maPeriod
+                        || this.Hub.CloseThroughOffsetTicks != this.closeThroughOffsetTicks
+                        || this.Hub.CloseThroughColorArgb != this.closeThroughLineColor.ToArgb();
+                    stop = this.Hub.StopLoss;
+                    int pulse = this.Hub.MaExitPulse;
                     if (pulse != this.lastMaExitPulse)
                     {
                         this.lastMaExitPulse = pulse;
                         maExitNow = this.maExitOn && this.AccountHasWork();
+                    }
+
+                    int closePulse = this.Hub.CloseThroughPulse;
+                    if (closePulse != this.lastCloseThroughPulse)
+                    {
+                        this.lastCloseThroughPulse = closePulse;
+                        closeThroughNow = this.Hub.ShowCloseThrough && this.AccountHasWork();
                     }
                 }
                 if (scalpStale)
                     this.PublishVisualSettings();
                 if (maExitNow)
                     this.TryMaExit();
+                if (closeThroughNow)
+                    this.TryCloseThroughExit();
                 if (command == TradeSetupHub.ScalpStopCommand && this.scalpingOn && stop.HasValue)
                     this.SetStatus("Scalp: SL → " + (this.CurrentSymbol?.FormatPrice(stop.Value)
                         ?? stop.Value.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)));
@@ -1294,19 +1548,21 @@ namespace TNTradePanel.Plugin
             this.ApplyLiveSizing();
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.EntryColorArgb = this.entryLineColor.ToArgb();
-                TradeSetupHub.Current.StopColorArgb = this.stopLineColor.ToArgb();
-                TradeSetupHub.Current.TakeProfitColorArgb = this.takeProfitLineColor.ToArgb();
-                TradeSetupHub.Current.BreakEvenColorArgb = this.breakEvenLineColor.ToArgb();
-                TradeSetupHub.Current.LineWidth = this.lineWidth;
-                TradeSetupHub.Current.LineStyle = this.lineStyle;
-                TradeSetupHub.Current.ScalpingOn = this.scalpingOn;
-                TradeSetupHub.Current.ScalpOffsetTicks = this.beOffsetTicks;
-                TradeSetupHub.Current.MaExitOn = this.maExitOn;
-                TradeSetupHub.Current.MaType = this.maType;
-                TradeSetupHub.Current.MaPeriod = this.maPeriod;
+                this.Hub.EntryColorArgb = this.entryLineColor.ToArgb();
+                this.Hub.StopColorArgb = this.stopLineColor.ToArgb();
+                this.Hub.TakeProfitColorArgb = this.takeProfitLineColor.ToArgb();
+                this.Hub.BreakEvenColorArgb = this.breakEvenLineColor.ToArgb();
+                this.Hub.CloseThroughColorArgb = this.closeThroughLineColor.ToArgb();
+                this.Hub.CloseThroughOffsetTicks = this.closeThroughOffsetTicks;
+                this.Hub.LineWidth = this.lineWidth;
+                this.Hub.LineStyle = this.lineStyle;
+                this.Hub.ScalpingOn = this.scalpingOn;
+                this.Hub.ScalpOffsetTicks = this.beOffsetTicks;
+                this.Hub.MaExitOn = this.maExitOn;
+                this.Hub.MaType = this.maType;
+                this.Hub.MaPeriod = this.maPeriod;
             }
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
         }
 
         /// <summary>
@@ -1316,7 +1572,7 @@ namespace TNTradePanel.Plugin
         {
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup current = TradeSetupHub.Current;
+                TradeSetup current = this.Hub;
                 bool changed = current.LossLimitUsd != this.lossLimitUsd
                     || current.UseFixedContracts != this.fixedContractsMode
                     || Math.Abs(current.FixedContracts - this.fixedContracts) > 1e-6;
@@ -1330,11 +1586,11 @@ namespace TNTradePanel.Plugin
         private void RefreshQtyUi()
         {
             if (this.ApplyLiveSizing())
-                TradeSetupHub.NotifySetupChanged();
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
 
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = CloneSetup(TradeSetupHub.Current);
+                setup = CloneSetup(this.Hub);
 
             PositionSizeResult size = this.CalculateSize(setup, out bool minOne, out bool qtyCapped);
             var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -1664,7 +1920,7 @@ namespace TNTradePanel.Plugin
             double price = last.Price;
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = CloneSetup(TradeSetupHub.Current);
+                setup = CloneSetup(this.Hub);
 
             if (!setup.ShowBreakEven || !setup.BreakEven.HasValue)
                 return;
@@ -1691,17 +1947,17 @@ namespace TNTradePanel.Plugin
             this.lastAppliedBreakEven = be;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.ShowStop = true;
-                TradeSetupHub.Current.StopLoss = beStop;
-                TradeSetupHub.Current.StopLocked = true;
+                this.Hub.ShowStop = true;
+                this.Hub.StopLoss = beStop;
+                this.Hub.StopLocked = true;
                 // Widen limit stays the stop captured at the last entry; BE only moves the line.
-                TradeSetupHub.Current.ShowBreakEven = false;
-                TradeSetupHub.Current.BreakEven = null;
+                this.Hub.ShowBreakEven = false;
+                this.Hub.BreakEven = null;
             }
 
             this.beArmed = false;
             this.lastAppliedBreakEven = null;
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.RefreshDrawButtonUi();
             this.SetStatus("BE hit: SL → entry + " + this.beOffsetTicks + " ticks. BE line removed.");
         }
@@ -1720,7 +1976,7 @@ namespace TNTradePanel.Plugin
             double capped;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 if (setup.Dragging || !setup.StopLocked || !setup.ShowStop || !setup.StopLoss.HasValue)
                     return;
 
@@ -1740,9 +1996,62 @@ namespace TNTradePanel.Plugin
                 setup.StopLoss = capped;
             }
 
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.SetStatus("SL restored to entry stop: "
                 + (this.CurrentSymbol?.FormatPrice(capped) ?? capped.ToString("0.####")));
+        }
+
+        /// <summary>
+        /// Backup for when the chart indicator is not loaded. The indicator owns the line
+        /// while it is attached, so this does not fight a drag or a live chart update.
+        /// </summary>
+        private void EnforceFixedLossStop()
+        {
+            if (TradeSetupHub.ListenerCount(this.HubKey) > 0 || this.CurrentSymbol == null)
+                return;
+
+            bool changed = false;
+            lock (TradeSetupHub.Sync)
+            {
+                TradeSetup setup = this.Hub;
+                if (setup.Dragging || !setup.UseFixedContracts || !setup.ShowStop || !setup.StopLoss.HasValue)
+                    return;
+                if (setup.LossLimitUsd <= 0 || setup.FixedContracts <= 0)
+                    return;
+
+                double tick = this.CurrentSymbol.TickSize > 0 ? this.CurrentSymbol.TickSize : 0.25;
+                double market = 0;
+                try
+                {
+                    if (this.CurrentSymbol.Last > 0)
+                        market = this.CurrentSymbol.Last;
+                    else if (this.CurrentSymbol.Bid > 0)
+                        market = this.CurrentSymbol.Bid;
+                }
+                catch
+                {
+                }
+
+                Position position = this.FindPosition();
+                int positionDirection = position == null ? 0 : (position.Side == Side.Buy ? 1 : -1);
+                int direction = PositionSizing.FixedLossDirection(setup, positionDirection, setup.StopLoss.Value, market, tick);
+                if (direction == 0)
+                    return;
+
+                double anchor = PositionSizing.FixedLossAnchor(this.CurrentSymbol, setup, direction, market);
+                if (anchor <= 0)
+                    return;
+
+                double capped = PositionSizing.ClampStopToFixedLoss(this.CurrentSymbol, setup, setup.StopLoss.Value, anchor, direction, market);
+                if (Math.Abs(capped - setup.StopLoss.Value) < tick * 0.5)
+                    return;
+
+                setup.StopLoss = capped;
+                changed = true;
+            }
+
+            if (changed)
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
         }
 
         private void RefreshGhostOrderWarn()
@@ -1883,12 +2192,12 @@ namespace TNTradePanel.Plugin
 
         private void CheckVirtualStopTouch(double? lastPrice = null)
         {
-            if (this.panicBusy || this.slCloseBusy || this.currentAccount == null)
+            if (this.panicBusy || this.slCloseBusy || this.closeBeBusy || this.currentAccount == null)
                 return;
 
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = CloneSetup(TradeSetupHub.Current);
+                setup = CloneSetup(this.Hub);
 
             if (!setup.ShowStop || !setup.StopLoss.HasValue)
                 return;
@@ -1968,12 +2277,12 @@ namespace TNTradePanel.Plugin
                     + " USD) — trading blocked.";
 
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.UseEntryLine = this.entryCheckOn;
+                this.Hub.UseEntryLine = this.entryCheckOn;
             this.ApplyLiveSizing();
 
             TradeSetup setup;
             lock (TradeSetupHub.Sync)
-                setup = CloneSetup(TradeSetupHub.Current);
+                setup = CloneSetup(this.Hub);
 
             if (!setup.ShowStop || !setup.StopLoss.HasValue)
                 return "SL line required.";
@@ -1991,6 +2300,37 @@ namespace TNTradePanel.Plugin
                 ? PositionSizing.RoundToTick(this.CurrentSymbol, setup.Entry.Value)
                 : PositionSizing.RoundToTick(this.CurrentSymbol, PositionSizing.MarketEntry(this.CurrentSymbol, direction));
             double stop = PositionSizing.RoundToTick(this.CurrentSymbol, setup.StopLoss.Value);
+            double lossAnchor = setup.HasEntryLine
+                ? entry
+                : PositionSizing.MarketEntry(this.CurrentSymbol, direction);
+            if (lossAnchor <= 0)
+                lossAnchor = entry;
+            double mark = 0;
+            try
+            {
+                if (this.CurrentSymbol.Last > 0)
+                    mark = this.CurrentSymbol.Last;
+                else if (this.CurrentSymbol.Bid > 0)
+                    mark = this.CurrentSymbol.Bid;
+            }
+            catch
+            {
+            }
+
+            double cappedStop = PositionSizing.ClampStopToFixedLoss(this.CurrentSymbol, setup, stop, lossAnchor, direction, mark > 0 ? mark : lossAnchor);
+            double stopTick = this.CurrentSymbol.TickSize > 0 ? this.CurrentSymbol.TickSize : 0.25;
+            if (Math.Abs(cappedStop - stop) >= stopTick * 0.5)
+            {
+                stop = cappedStop;
+                setup.StopLoss = stop;
+                lock (TradeSetupHub.Sync)
+                {
+                    if (this.Hub.ShowStop)
+                        this.Hub.StopLoss = stop;
+                }
+
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
+            }
             double? tp = setup.ShowTakeProfit && setup.TakeProfit.HasValue
                 ? PositionSizing.RoundToTick(this.CurrentSymbol, setup.TakeProfit.Value)
                 : (double?)null;
@@ -2061,12 +2401,18 @@ namespace TNTradePanel.Plugin
             // Entry and TP became real orders, so their lines are cleared.
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.LockStopAtCurrent(entry, this.CurrentSymbol?.TickSize ?? 0);
-                TradeSetupHub.Current.ClearUnlockedLines();
+                this.Hub.LockStopAtCurrent(entry, this.CurrentSymbol?.TickSize ?? 0);
+                this.Hub.ClearUnlockedLines();
             }
-            TradeSetupHub.NotifySetupChanged();
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
             this.beArmed = false;
-            this.ArmTradeManagement(Math.Abs(entry - stop));
+            bool freshArm = !this.mgmtActive || this.mgmtRiskDistance <= 0;
+            double riskDistance = Math.Abs(entry - stop);
+            this.ArmTradeManagement(riskDistance);
+            string limitNote = null;
+            if (freshArm && this.tradeManagementOn && this.partialExitMode == 1)
+                limitNote = this.PlaceEntryPartialLimits(
+                    this.CurrentSymbol, this.currentAccount, side, entry, riskDistance, size.Quantity);
 
             bool raisedLimit = false;
             if (size.RiskPerContract > 0 && size.Quantity > 0)
@@ -2089,25 +2435,30 @@ namespace TNTradePanel.Plugin
                 }
             }
 
+            string note = null;
             if (minOne)
             {
-                return OkWithNote + "Entry sent with minimum lot (quantity was 0). Loss limit raised to "
+                note = OkWithNote + "Entry sent with minimum lot (quantity was 0). Loss limit raised to "
                     + this.EffectiveLossLimitUsd.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
                     + " USD until flat.";
             }
-
-            if (raisedLimit)
+            else if (raisedLimit)
             {
-                return OkWithNote + "Entry sent at fixed size. Loss limit raised to "
+                note = OkWithNote + "Entry sent at fixed size. Loss limit raised to "
                     + this.effectiveLossLimitUsd.Value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
                     + " USD until flat.";
             }
-            if (qtyCapped)
+            else if (qtyCapped)
             {
-                return OkWithNote + "Entry sent — quantity capped to max open contracts ("
+                note = OkWithNote + "Entry sent — quantity capped to max open contracts ("
                     + FormatQty(this.CurrentSymbol, size.Quantity) + ").";
             }
-            return null;
+
+            if (string.IsNullOrEmpty(limitNote))
+                return note;
+            if (string.IsNullOrEmpty(note))
+                return OkWithNote + "Entry sent. " + limitNote;
+            return note + " " + limitNote;
         }
 
         private string CheckScaleInAllowed(int direction, double stop)
@@ -2169,6 +2520,17 @@ namespace TNTradePanel.Plugin
         /// <summary>Same flatten as Panic. The MA exit button stays on for the next touch.</summary>
         private void TryMaExit()
         {
+            this.FlattenForExit("MA exit (" + (this.maType == 1 ? "EMA" : "SMA") + " " + this.maPeriod + ")");
+        }
+
+        /// <summary>Candle closed beyond the close-through line. Same flatten as Panic.</summary>
+        private void TryCloseThroughExit()
+        {
+            this.FlattenForExit("Close-through");
+        }
+
+        private void FlattenForExit(string reason)
+        {
             if (this.currentAccount == null || this.panicBusy || this.slCloseBusy || this.lossLimitCloseBusy)
                 return;
 
@@ -2177,13 +2539,10 @@ namespace TNTradePanel.Plugin
             {
                 FlattenResult flat = this.FlattenAccount();
                 this.ResetSetupState();
-                string kind = this.maType == 1 ? "EMA" : "SMA";
                 if (flat.Errors.Count > 0)
-                    this.SetStatus("MA exit (" + kind + " " + this.maPeriod + "): "
-                        + flat.Closed + " positions, " + flat.Cancelled + " orders. " + flat.Errors[0]);
+                    this.SetStatus(reason + ": " + flat.Closed + " positions, " + flat.Cancelled + " orders. " + flat.Errors[0]);
                 else
-                    this.SetStatus("MA exit (" + kind + " " + this.maPeriod + "): account flat — "
-                        + flat.Closed + " positions, " + flat.Cancelled + " orders.");
+                    this.SetStatus(reason + ": account flat — " + flat.Closed + " positions, " + flat.Cancelled + " orders.");
             }
             finally
             {
@@ -2247,8 +2606,8 @@ namespace TNTradePanel.Plugin
         private void ResetSetupState()
         {
             lock (TradeSetupHub.Sync)
-                TradeSetupHub.Current.ClearLines();
-            TradeSetupHub.RequestClearLines();
+                this.Hub.ClearLines();
+            TradeSetupHub.RequestClearLines(this.HubKey);
             this.beArmed = false;
             this.lastAppliedBreakEven = null;
             this.ClearTradeManagement();
@@ -2274,6 +2633,7 @@ namespace TNTradePanel.Plugin
             this.mgmtBeDone = this.beAfterPct <= 0;
             this.mgmtPartial1Done = this.partial1LevelPct <= 0;
             this.mgmtPartial2Done = this.partial2LevelPct <= 0;
+            this.mgmtPartialsAsLimits = this.partialExitMode == 1;
             this.mgmtBusy = false;
             this.mgmtAwaitingFill = false;
             this.mgmtQtyBeforePartial = 0;
@@ -2297,8 +2657,21 @@ namespace TNTradePanel.Plugin
             if (!risk.HasValue || risk.Value <= 0)
                 return;
 
+            bool wasArmed = this.mgmtActive && this.mgmtRiskDistance > 0;
             this.ArmTradeManagement(risk.Value);
             this.mgmtSawPosition = true;
+            if (!wasArmed && this.mgmtActive && this.mgmtPartialsAsLimits)
+            {
+                string note = this.PlaceEntryPartialLimits(
+                    position.Symbol ?? this.CurrentSymbol,
+                    position.Account ?? this.currentAccount,
+                    position.Side,
+                    position.OpenPrice,
+                    risk.Value,
+                    position.Quantity);
+                if (!string.IsNullOrEmpty(note))
+                    this.SetStatus(note);
+            }
         }
 
         private double? ResolveManagementRiskDistance(Position position)
@@ -2317,7 +2690,7 @@ namespace TNTradePanel.Plugin
             double? lockedFloor;
             lock (TradeSetupHub.Sync)
             {
-                TradeSetup setup = TradeSetupHub.Current;
+                TradeSetup setup = this.Hub;
                 stop = setup.StopLoss;
                 lockedTicks = setup.LockedStopTicks;
                 lockedFloor = setup.LockedStopFloor;
@@ -2351,6 +2724,7 @@ namespace TNTradePanel.Plugin
             this.mgmtBeDone = false;
             this.mgmtPartial1Done = false;
             this.mgmtPartial2Done = false;
+            this.mgmtPartialsAsLimits = false;
             this.mgmtBusy = false;
             this.mgmtAwaitingFill = false;
             this.mgmtQtyBeforePartial = 0;
@@ -2371,8 +2745,8 @@ namespace TNTradePanel.Plugin
             }
 
             string flags = (this.mgmtBeDone ? "BE✓" : "BE")
-                + " " + (this.mgmtPartial1Done ? "P1✓" : "P1")
-                + " " + (this.mgmtPartial2Done ? "P2✓" : "P2");
+                + " " + this.PartialFlag(1, this.mgmtPartial1Done, this.partial1LevelPct)
+                + " " + this.PartialFlag(2, this.mgmtPartial2Done, this.partial2LevelPct);
 
             if (position == null || position.OpenPrice <= 0)
                 return "TM: armed " + flags;
@@ -2385,6 +2759,107 @@ namespace TNTradePanel.Plugin
             double prog = direction * (price.Value - position.OpenPrice) / this.mgmtRiskDistance * 100.0;
             string color = prog >= this.beAfterPct && this.beAfterPct > 0 ? "#40c070" : "#d0d0d0";
             return "<b style=\"color:" + color + "\">TM: " + prog.ToString("0.#", inv) + "%R</b> " + flags;
+        }
+
+        private string PartialFlag(int step, bool done, double levelPct)
+        {
+            string name = step == 1 ? "P1" : "P2";
+            if (levelPct <= 0 || done)
+                return name + "✓";
+            if (this.mgmtPartialsAsLimits)
+                return name + " lim";
+            return name;
+        }
+
+        /// <summary>
+        /// Resting reduce limits for TP1 and TP2. Size matches the program close: ceil(% of this
+        /// entry, then ceil(% of what remains). Prices are Entry ± stop-distance × level%.
+        /// A level already through the market is skipped so it cannot open the other side.
+        /// </summary>
+        private string PlaceEntryPartialLimits(
+            Symbol symbol, Account account, Side entrySide, double entry, double riskDistance, double quantity)
+        {
+            if (symbol == null || account == null || entry <= 0 || riskDistance <= 0 || quantity <= 0)
+                return "TP limits not placed.";
+
+            int direction = entrySide == Side.Buy ? 1 : -1;
+            Side exitSide = entrySide == Side.Buy ? Side.Sell : Side.Buy;
+            string limitType = this.FindOrderTypeId(symbol, OrderTypeUsage.Order, OrderTypeBehavior.Limit) ?? OrderType.Limit;
+
+            double qty1 = this.partial1LevelPct > 0
+                ? this.CeilPartialQuantity(symbol, quantity, this.partial1ClosePct)
+                : 0;
+            double left = Math.Max(0, quantity - qty1);
+            double qty2 = this.partial2LevelPct > 0 && left > 0
+                ? this.CeilPartialQuantity(symbol, left, this.partial2ClosePct)
+                : 0;
+
+            var parts = new List<string>();
+            if (qty1 > 0)
+                parts.Add(this.SendPartialLimit(symbol, account, exitSide, limitType, 1, qty1, entry, direction, riskDistance, this.partial1LevelPct));
+            if (qty2 > 0)
+                parts.Add(this.SendPartialLimit(symbol, account, exitSide, limitType, 2, qty2, entry, direction, riskDistance, this.partial2LevelPct));
+            if (parts.Count == 0)
+                return null;
+            return string.Join(" ", parts);
+        }
+
+        private string SendPartialLimit(
+            Symbol symbol, Account account, Side exitSide, string limitType,
+            int step, double qty, double entry, int direction, double riskDistance, double levelPct)
+        {
+            double price = PositionSizing.RoundToTick(symbol, entry + direction * riskDistance * (levelPct / 100.0));
+            string label = "P" + step;
+            if (price <= 0 || (direction > 0 && price <= entry) || (direction < 0 && price >= entry))
+                return label + " limit skipped.";
+            if (this.IsLimitMarketable(symbol, exitSide, price))
+                return label + " limit skipped (price already through "
+                    + (symbol.FormatPrice(price) ?? price.ToString("0.####")) + ").";
+
+            TradingOperationResult result;
+            try
+            {
+                result = Core.Instance.PlaceOrder(new PlaceOrderRequestParameters
+                {
+                    Account = account,
+                    Symbol = symbol,
+                    Side = exitSide,
+                    Quantity = qty,
+                    Price = price,
+                    OrderTypeId = limitType,
+                    TimeInForce = TimeInForce.GTC,
+                    Comment = "TNTradePanel TM P" + step
+                });
+            }
+            catch (Exception ex)
+            {
+                return label + " limit failed — " + ex.Message;
+            }
+
+            if (result != null && result.Status == TradingOperationResultStatus.Success)
+                return label + " limit " + FormatQty(symbol, qty) + " @ " + (symbol.FormatPrice(price) ?? price.ToString("0.####"));
+            return label + " limit failed — " + (result?.Message ?? "unknown error");
+        }
+
+        private bool IsLimitMarketable(Symbol symbol, Side side, double price)
+        {
+            if (symbol == null || price <= 0)
+                return false;
+            try
+            {
+                if (side == Side.Sell)
+                {
+                    double bid = symbol.Bid > 0 ? symbol.Bid : symbol.Last;
+                    return bid > 0 && price <= bid;
+                }
+
+                double ask = symbol.Ask > 0 ? symbol.Ask : symbol.Last;
+                return ask > 0 && price >= ask;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private double? GetManagementMarkPrice(Position position, double? lastPrice)
@@ -2418,8 +2893,12 @@ namespace TNTradePanel.Plugin
         /// </summary>
         private void CheckTradeManagement(double? lastPrice = null)
         {
-            if (!this.tradeManagementOn || this.mgmtBusy
+            if (!this.tradeManagementOn || this.mgmtBusy || this.closeBeBusy
                 || this.panicBusy || this.slCloseBusy || this.lossLimitCloseBusy)
+                return;
+
+            this.ReleaseCloseBeLatchIfFilled();
+            if (this.closeBeAwaitingFill)
                 return;
 
             // Mid-trade enable: arm once a position + SL/risk exist.
@@ -2459,6 +2938,10 @@ namespace TNTradePanel.Plugin
             if (!this.mgmtBeDone && this.beAfterPct > 0 && progressPct + 1e-9 >= this.beAfterPct)
                 this.ApplyTradeManagementBe(position);
 
+            // Limits were sent at entry. BE still trails here; the partials must not be market-closed as well.
+            if (this.mgmtPartialsAsLimits)
+                return;
+
             // One partial per update. The next level waits until this fill shows up in the position,
             // otherwise a fast move through both targets would size the second close off the old quantity.
             if (this.mgmtAwaitingFill)
@@ -2483,6 +2966,112 @@ namespace TNTradePanel.Plugin
 
         private void ApplyTradeManagementBe(Position position)
         {
+            double? beStop = this.MoveStopLineToBreakEven(position, clearBeLine: false);
+            if (!beStop.HasValue)
+                return;
+
+            this.mgmtBeDone = true;
+            this.lastLimitText = null;
+            TradeSetupHub.NotifySetupChanged(this.HubKey);
+            this.SetStatus("TM: BE after " + this.beAfterPct.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)
+                + "% — SL → " + (this.CurrentSymbol?.FormatPrice(beStop.Value) ?? beStop.Value.ToString("0.####")));
+        }
+
+        /// <summary>
+        /// Market-closes the configured percent of the open position (ceil to the lot step),
+        /// then pulls the virtual SL to average entry + BE offset ticks.
+        /// </summary>
+        private string TryClosePartialAndMoveBe()
+        {
+            if (this.currentAccount == null)
+                return "Select an account from the list.";
+            if (this.CurrentSymbol == null)
+                return "Link the panel to a chart first.";
+            if (this.panicBusy || this.slCloseBusy || this.lossLimitCloseBusy)
+                return "Close is already running.";
+
+            Position position = this.FindPosition();
+            if (position == null || position.Quantity <= 0)
+                return "No open position on this symbol.";
+
+            double closeQty = this.CeilPartialQuantity(position, this.closeBePct);
+            if (closeQty <= 0)
+                return "Close quantity is 0.";
+
+            Symbol symbol = position.Symbol ?? this.CurrentSymbol;
+            string orderTypeId = this.FindOrderTypeId(symbol, OrderTypeUsage.Order, OrderTypeBehavior.Market) ?? OrderType.Market;
+
+            this.closeBeBusy = true;
+            try
+            {
+                TradingOperationResult result = Core.Instance.PlaceOrder(new PlaceOrderRequestParameters
+                {
+                    Account = position.Account,
+                    Symbol = symbol,
+                    Side = position.Side == Side.Buy ? Side.Sell : Side.Buy,
+                    Quantity = closeQty,
+                    OrderTypeId = orderTypeId,
+                    TimeInForce = TimeInForce.GTC,
+                    Comment = "TNTradePanel Close BE"
+                });
+
+                if (result == null || result.Status != TradingOperationResultStatus.Success)
+                    return "Close " + this.closeBePct + "% + BE failed — " + (result?.Message ?? "unknown error");
+
+                this.closeBeQtyBefore = position.Quantity;
+                this.closeBeSentUtc = DateTime.UtcNow;
+                this.closeBeAwaitingFill = true;
+                if (this.mgmtActive)
+                {
+                    this.mgmtBeDone = true;
+                    this.mgmtQtyBeforePartial = position.Quantity;
+                    this.mgmtAwaitingFill = this.closeBeAwaitingFill;
+                    this.lastLimitText = null;
+                }
+
+                double? beStop = this.MoveStopLineToBreakEven(position, clearBeLine: true);
+                this.beArmed = false;
+                this.lastAppliedBreakEven = null;
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
+                this.RefreshDrawButtonUi();
+
+                string qtyText = "sent " + FormatQty(symbol, closeQty) + " of " + FormatQty(symbol, position.Quantity);
+                if (!beStop.HasValue)
+                    return "Close " + this.closeBePct + "% + BE: " + qtyText + ". No entry price — SL not moved.";
+
+                string priceText = symbol?.FormatPrice(beStop.Value) ?? beStop.Value.ToString("0.####");
+                return "Close " + this.closeBePct + "% + BE: " + qtyText + ". SL → " + priceText + ".";
+            }
+            finally
+            {
+                this.closeBeBusy = false;
+            }
+        }
+
+        /// <summary>Clears the double-click latch once the position quantity has dropped, or after a few seconds.</summary>
+        private void ReleaseCloseBeLatchIfFilled()
+        {
+            if (!this.closeBeAwaitingFill)
+                return;
+
+            Position position = this.FindPosition();
+            bool dropped = position == null || position.Quantity <= 0
+                || Math.Abs(position.Quantity - this.closeBeQtyBefore) > 1e-6;
+            bool timedOut = this.closeBeSentUtc != default
+                && (DateTime.UtcNow - this.closeBeSentUtc).TotalSeconds > 4;
+            if (dropped || timedOut)
+                this.closeBeAwaitingFill = false;
+        }
+
+        /// <summary>
+        /// Moves the virtual SL to average entry + BE offset ticks and locks it there.
+        /// Returns the new stop, or null when the position has no entry price.
+        /// </summary>
+        private double? MoveStopLineToBreakEven(Position position, bool clearBeLine)
+        {
+            if (position == null || position.OpenPrice <= 0)
+                return null;
+
             double tick = position.Symbol?.TickSize > 0
                 ? position.Symbol.TickSize
                 : (this.CurrentSymbol?.TickSize > 0 ? this.CurrentSymbol.TickSize : 0.25);
@@ -2493,20 +3082,21 @@ namespace TNTradePanel.Plugin
 
             lock (TradeSetupHub.Sync)
             {
-                TradeSetupHub.Current.ShowStop = true;
-                TradeSetupHub.Current.StopLoss = beStop;
-                TradeSetupHub.Current.StopLocked = true;
-                TradeSetupHub.Current.LockedStopFloor = beStop;
-                // Keep the original risk ticks for widen-cap; only move the visible SL to BE.
-                if (TradeSetupHub.Current.LockedStopTicks <= 0)
-                    TradeSetupHub.Current.LockedStopTicks = this.beOffsetTicks;
+                this.Hub.ShowStop = true;
+                this.Hub.StopLoss = beStop;
+                this.Hub.StopLocked = true;
+                this.Hub.LockedStopFloor = beStop;
+                // Floor at BE is the tighter widen-cap, so the line cannot be dragged back into a loss.
+                if (this.Hub.LockedStopTicks <= 0)
+                    this.Hub.LockedStopTicks = this.beOffsetTicks;
+                if (clearBeLine)
+                {
+                    this.Hub.ShowBreakEven = false;
+                    this.Hub.BreakEven = null;
+                }
             }
 
-            this.mgmtBeDone = true;
-            this.lastLimitText = null;
-            TradeSetupHub.NotifySetupChanged();
-            this.SetStatus("TM: BE after " + this.beAfterPct.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)
-                + "% — SL → " + (this.CurrentSymbol?.FormatPrice(beStop) ?? beStop.ToString("0.####")));
+            return beStop;
         }
 
         /// <summary>Sends the partial and returns true when the order was accepted.</summary>
@@ -2564,17 +3154,23 @@ namespace TNTradePanel.Plugin
 
         private double CeilPartialQuantity(Position position, double closePct)
         {
-            if (position == null || position.Quantity <= 0 || closePct <= 0)
+            if (position == null)
+                return 0;
+            return this.CeilPartialQuantity(position.Symbol ?? this.CurrentSymbol, position.Quantity, closePct);
+        }
+
+        private double CeilPartialQuantity(Symbol symbol, double quantity, double closePct)
+        {
+            if (quantity <= 0 || closePct <= 0)
                 return 0;
 
-            Symbol symbol = position.Symbol ?? this.CurrentSymbol;
             double lotStep = symbol != null && symbol.LotStep > 0 ? symbol.LotStep : 1.0;
-            double raw = position.Quantity * (closePct / 100.0);
+            double raw = quantity * (closePct / 100.0);
             double closeQty = Math.Ceiling(raw / lotStep - 1e-9) * lotStep;
             if (closeQty < lotStep)
                 closeQty = lotStep;
-            if (closeQty > position.Quantity)
-                closeQty = position.Quantity;
+            if (closeQty > quantity)
+                closeQty = quantity;
             return closeQty;
         }
 
@@ -2995,15 +3591,18 @@ namespace TNTradePanel.Plugin
                 StopLoss = source.StopLoss,
                 TakeProfit = source.TakeProfit,
                 BreakEven = source.BreakEven,
+                CloseThrough = source.CloseThrough,
                 ShowEntry = source.ShowEntry,
                 ShowStop = source.ShowStop,
                 ShowTakeProfit = source.ShowTakeProfit,
                 ShowBreakEven = source.ShowBreakEven,
+                ShowCloseThrough = source.ShowCloseThrough,
                 UseEntryLine = source.UseEntryLine,
                 EntryColorArgb = source.EntryColorArgb,
                 StopColorArgb = source.StopColorArgb,
                 TakeProfitColorArgb = source.TakeProfitColorArgb,
                 BreakEvenColorArgb = source.BreakEvenColorArgb,
+                CloseThroughColorArgb = source.CloseThroughColorArgb,
                 LineWidth = source.LineWidth,
                 LineStyle = source.LineStyle,
                 StopLocked = source.StopLocked,
@@ -3015,7 +3614,9 @@ namespace TNTradePanel.Plugin
                 MaExitOn = source.MaExitOn,
                 MaType = source.MaType,
                 MaPeriod = source.MaPeriod,
-                MaExitPulse = source.MaExitPulse
+                MaExitPulse = source.MaExitPulse,
+                CloseThroughOffsetTicks = source.CloseThroughOffsetTicks,
+                CloseThroughPulse = source.CloseThroughPulse
             };
         }
     }

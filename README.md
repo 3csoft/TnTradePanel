@@ -22,13 +22,14 @@ Watch on YouTube: [https://youtu.be/sMG_ZUogGO0](https://youtu.be/sMG_ZUogGO0)
 - **Min 1 contract (optional, off by default)** — if risk-amount sizing gives quantity 0, enter with the minimum lot and temporarily raise the risk-amount limit to that trade's risk until flat. Fix-contracts mode does not use this fallback.
 - **Daily max loss (USD, 0 = off)** — once the day's PnL (broker Net PnL + live open PnL) reaches −limit, entries are blocked and the account is flattened.
 - **Max open contracts** — default 10; entries/scale-ins are capped so total open size on the linked symbol cannot exceed this (partial fill of the sized quantity when headroom is smaller).
-- **Lines** — place or clear Entry, SL, TP on the color-linked chart (indicator required). Each line has a wide colored tag with a round grip on the left for easy dragging.
+- **Lines** — place or clear Entry, SL, TP on the color-linked chart (indicator required). Each symbol keeps its own lines: an MNQ chart and an MGC chart do not share levels, buttons, or commands. Each line has a wide colored tag with a round grip on the left for easy dragging.
 - **LONG / SHORT** — draw direction; opposite side blocked while a position is open.
 - **Entry on/off** — toggle Entry while SL/TP are already out; always snaps to current market.
 - **Enter** — market / limit / stop entry with TP; SL remains a **virtual line** (no protective SL order).
 - **Virtual SL** — when price touches the SL line, **all positions and orders** on the selected account are flattened.
 - **SL risk lock** — after entry, SL cannot widen beyond the stop captured at that entry (snaps back on drop). A scale-in overwrites the baseline with wherever the SL stands at the new entry.
 - **BE line** — purple button; with an open position, drag into place; on touch, SL moves to avg entry ± offset ticks and the BE line is removed.
+- **Close % + BE** — market-closes that percent of the open position on the linked symbol (rounded up to the lot step; 1 contract × 50% closes 1), then moves the virtual SL to average entry + the BE offset. The percent is the number above the button (also in Settings). A second click waits until the fill shows up.
 - **Scalping** — panel toggle, off by default. In profit, when the current with-trend candle breaks the last counter-candle group (long: the reds' highest high; short: the greens' lowest low), the SL jumps past that group's other extreme by the offset in Settings. The same tick offset is used when a BE line is hit.
 - **Partial close & trade management** (Settings, off by default) — after entry, optional auto BE and two partial exits measured as % of the Entry↔SL distance. Partial size uses ceil (1 contract × 50% closes 1) and is sent as a reducing market order, so a 4-lot position at 75% closes 3 and leaves 1. The second partial waits until that fill reduces the open quantity. Remainder is left for manual exit.
 - **Scale-in** — only allowed when SL is already at/beyond prior entry (no open risk).
@@ -124,7 +125,7 @@ Override via MSBuild properties or by editing [`Directory.Build.props`](Director
 
 ```
 Plugin  (TNTradePanel)
-   ↕  TradeSetupHub  (shared state via AppDomain.SetData)
+   ↕  TradeSetupHub  (one slot per product: MNQ and MGC stay apart)
 Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
          ↓
    Core.Instance.PlaceOrder  (entry + TP; no SL order)
@@ -150,6 +151,8 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 | **LONG / SHORT** | Draw direction |
 | **Lines** | Toggle Entry/SL/TP placement (yellow button) |
 | **BE line** | Toggle break-even line (open position only); removed when hit |
+| **Close %** | Percent of the open position to close (1–100). The button label follows it |
+| **Close % + BE** | Market-close that percent now, then pull the SL line to breakeven |
 | **Scalping** | Toggle the candle-trail stop (in profit only) |
 | **MA kiszállás** | Toggle MA exit. On a fresh touch of the chart SMA/EMA, flatten the account like Panic |
 | **Enter** | Place order |
@@ -162,7 +165,8 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 - **Default size mode** — Risk amount or Fix contracts
 - **Default risk amount (USD)** — starting risk amount; also the emergency flatten limit
 - **Default fixed contracts** — starting contract count for Fix contracts mode
-- **BE hit: SL = avg entry + X ticks** — also the scalping SL offset past the counter-candle extreme
+- **BE hit: SL = avg entry + X ticks** — also the scalping SL offset past the counter-candle extreme, and the stop used by **Close % + BE**
+- **Close % + BE button** — default percent of the open quantity (1–100, ceil)
 - **Allow 1 contract when quantity = 0** (default off)
 - **Daily max loss (USD, 0 = off)**
 - **Max open contracts** (default 10)
@@ -176,7 +180,8 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 
 ## Troubleshooting
 
-- **No lines / BE / scalping / MA exit does nothing** — add **TN Trade Panel Lines** to the chart and restart Quantower after a DLL update. MA exit uses that chart's timeframe. The status bar warns if the indicator is missing.
+- **No lines / BE / scalping / MA exit does nothing** — add **TN Trade Panel Lines** to that chart and restart Quantower after a DLL update. The indicator is counted per symbol: MNQ's panel does not see MGC's indicator. MA exit uses that chart's timeframe. The status bar warns if the indicator is missing.
+- **Lines or buttons jump between MNQ and MGC** — each product has its own setup. Color-link each panel to its own chart. Panic, virtual SL, and MA exit still flatten the whole selected account.
 - **MA exit did not close while price was already on the average** — arming waits for the next touch, so a candle that is sitting on the MA does not flatten until price leaves and comes back.
 - **Wrong symbol / continuous vs dated** — panel and indicator match continuous roots (e.g. `MNQ`) to dated contracts (`MNQZ6.CME`).
 - **SL widens again** — restart Quantower after updating DLLs so both plugin and indicator load the same build.

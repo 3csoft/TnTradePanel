@@ -252,5 +252,124 @@ namespace TNTradePanel.Shared
 
             return Math.Round(price / tickSize) * tickSize;
         }
+
+        /// <summary>
+        /// Side used when a fixed-size loss cap measures stop distance.
+        /// An open position wins; otherwise the stop's side of the entry line or the market.
+        /// </summary>
+        public static int FixedLossDirection(TradeSetup setup, int positionDirection, double stop, double market, double tick)
+        {
+            if (positionDirection != 0)
+                return positionDirection;
+            if (tick <= 0)
+                tick = 0.25;
+            if (setup != null && setup.HasEntryLine && Math.Abs(stop - setup.Entry.Value) >= tick * 0.5)
+                return stop < setup.Entry.Value ? 1 : -1;
+            if (market > 0 && Math.Abs(stop - market) >= tick * 0.5)
+                return stop < market ? 1 : -1;
+            return setup != null && setup.DrawDirection < 0 ? -1 : 1;
+        }
+
+        /// <summary>
+        /// Price the fixed-size loss cap is measured from.
+        /// Entry line when it is on the chart; otherwise the live market for that side.
+        /// </summary>
+        public static double FixedLossAnchor(Symbol symbol, TradeSetup setup, int direction, double marketFallback)
+        {
+            if (setup != null && setup.HasEntryLine)
+                return setup.Entry.Value;
+            double market = MarketEntry(symbol, direction);
+            return market > 0 ? market : marketFallback;
+        }
+
+        /// <summary>
+        /// Furthest stop whose loss at <paramref name="fixedContracts"/> is still within
+        /// <paramref name="lossLimitUsd"/>. Long: lowest price. Short: highest.
+        /// Null when the cap does not apply. At least one tick, so the stop stays off the anchor.
+        /// </summary>
+        public static double? WidestFixedLossStop(Symbol symbol, double anchor, int direction, double fixedContracts, double lossLimitUsd)
+        {
+            if (symbol == null || direction == 0 || anchor <= 0 || fixedContracts <= 0 || lossLimitUsd <= 0)
+                return null;
+
+            double tick = symbol.TickSize;
+            if (tick <= 0)
+                return null;
+
+            anchor = RoundToTick(symbol, anchor);
+            if (anchor <= 0)
+                return null;
+
+            double tickCost;
+            try
+            {
+                tickCost = symbol.GetTickCost(anchor);
+            }
+            catch
+            {
+                return null;
+            }
+
+            if (tickCost <= 0 || double.IsNaN(tickCost) || double.IsInfinity(tickCost))
+                return null;
+
+            double lotStep = symbol.LotStep > 0 ? symbol.LotStep : 1.0;
+            double quantity = Math.Floor((fixedContracts + lotStep * 1e-9) / lotStep) * lotStep;
+            if (symbol.MaxLot > 0 && quantity > symbol.MaxLot)
+                quantity = Math.Floor(symbol.MaxLot / lotStep) * lotStep;
+            if (quantity <= 0)
+                return null;
+
+            double perTick = quantity * tickCost;
+            if (perTick <= 0 || double.IsNaN(perTick) || double.IsInfinity(perTick))
+                return null;
+
+            int maxTicks = (int)Math.Floor(lossLimitUsd / perTick + 1e-6);
+            if (maxTicks < 1)
+                maxTicks = 1;
+
+            double raw = direction > 0
+                ? anchor - maxTicks * tick
+                : anchor + maxTicks * tick;
+            return RoundToTick(symbol, raw);
+        }
+
+        /// <summary>
+        /// In fixed-size mode, pull <paramref name="stop"/> in so the loss from <paramref name="anchor"/>
+        /// stays within the setup's loss limit. A tighter stop is left where it is.
+        /// The pull stops one tick short of <paramref name="market"/> so the adjustment itself cannot flatten.
+        /// </summary>
+        public static double ClampStopToFixedLoss(Symbol symbol, TradeSetup setup, double stop, double anchor, int direction, double market = 0)
+        {
+            if (setup == null || !setup.UseFixedContracts)
+                return stop;
+
+            double? widest = WidestFixedLossStop(symbol, anchor, direction, setup.FixedContracts, setup.LossLimitUsd);
+            if (!widest.HasValue)
+                return stop;
+
+            double capped = stop;
+            if (direction > 0 && stop < widest.Value)
+                capped = widest.Value;
+            else if (direction < 0 && stop > widest.Value)
+                capped = widest.Value;
+
+            if (capped == stop || market <= 0 || direction == 0)
+                return capped;
+
+            double tick = symbol != null && symbol.TickSize > 0 ? symbol.TickSize : 0.25;
+            double beyond = RoundToTick(symbol, direction > 0 ? market - tick : market + tick);
+            if (direction > 0 && capped > beyond)
+                capped = beyond;
+            else if (direction < 0 && capped < beyond)
+                capped = beyond;
+
+            // The market guard must not widen a stop the user already placed tighter.
+            if (direction > 0 && capped < stop)
+                return stop;
+            if (direction < 0 && capped > stop)
+                return stop;
+            return capped;
+        }
     }
 }
