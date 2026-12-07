@@ -8,7 +8,7 @@
 
 A dockable **risk-sized trade panel** for [Quantower](https://www.quantower.com), with draggable chart lines and a **virtual stop-loss** (no SL order — price touch flattens the account).
 
-You place Entry / SL / TP lines on the chart. The panel sizes the order from a **USD risk amount** or a **fixed contract count**, then **Enter** sends it with TP attached. The SL stays as a managed line. Optional tools after entry: break-even, partial exits, a scalping trail, and an MA exit that flattens the account when price touches a chart SMA or EMA.
+You place Entry / SL / TP lines on the chart. The panel sizes the order from a **USD risk amount** or a **fixed contract count**, then **Enter** sends it with TP attached. The SL stays as a managed line. Optional tools after entry: break-even, two partials (draggable TP1/TP2 lines, or reduce limits placed at entry), a scalping trail, an MA exit, and a close-through exit. The MA exit and the close-through exit both flatten the account.
 
 ### Short demo
 
@@ -31,10 +31,13 @@ Watch on YouTube: [https://youtu.be/sMG_ZUogGO0](https://youtu.be/sMG_ZUogGO0)
 - **BE line** — purple button; with an open position, drag into place; on touch, SL moves to avg entry ± offset ticks and the BE line is removed.
 - **Close % + BE** — market-closes that percent of the open position on the linked symbol (rounded up to the lot step; 1 contract × 50% closes 1), then moves the virtual SL to average entry + the BE offset. The percent is the number above the button (also in Settings). A second click waits until the fill shows up.
 - **Scalping** — panel toggle, off by default. In profit, when the current with-trend candle breaks the last counter-candle group (long: the reds' highest high; short: the greens' lowest low), the SL jumps past that group's other extreme by the offset in Settings. The same tick offset is used when a BE line is hit.
-- **Partial close & trade management** (Settings, off by default) — after entry, optional auto BE and two partial exits measured as % of the Entry↔SL distance. Partial size uses ceil (1 contract × 50% closes 1) and is sent as a reducing market order, so a 4-lot position at 75% closes 3 and leaves 1. The second partial waits until that fill reduces the open quantity. Remainder is left for manual exit.
+- **Partial close & trade management** (Settings, off by default) — after entry, optional auto BE and two partial exits (TP1 / TP2). Levels are a percent of the Entry↔SL distance captured at the fill, so a later BE does not move the targets. TP1 closes a percent of the open quantity (ceil; 1 contract × 50% closes 1). TP2 closes a percent of what is left. A 4-lot position at 75% then 50% closes 3, then half of the remainder. The second partial waits until the first fill shows up. Whatever is left stays for a manual exit. The panel status shows progress as %R, plus BE / P1 / P2.
+- **TP1 / TP2 exit** — **Program closes** (default) draws gray chart lines. Each tag shows the price, the contracts that level will close, and the estimated USD. Drag a line to rewrite that level percent (0 hides it; a partial that already fired hides its line). Before entry the lines follow the chart Entry↔SL distance; after entry they stay on the risk captured with the fill. Price reaching a line sends the reducing market close.
+- **Limit orders at entry** — the other TP1 / TP2 mode. At the fill, the same prices and sizes go out as resting reduce limits. A level already through the market is skipped, so it cannot open the other side. Auto BE still runs. Those partials are not market-closed as well. Status shows `P1 lim` / `P2 lim`.
 - **Scale-in** — only allowed when SL is already at/beyond prior entry (no open risk).
 - **Panic** — close everything on the account and reset line state.
 - **MA exit** — button under Scalping. While on, a fresh touch of the chart-timeframe SMA or EMA (type and period in Settings) flattens the account the same way as Panic, in profit or in loss. Turning it on does not exit if price is already on the average; the next touch does. Stays armed for the next trade.
+- **Átzárásos kiszállás** — needs an open position and the SL line. Places a draggable line inside the stop (Settings, default 4 ticks toward price; 0 sits on the SL). The next finished candle that closes through the line flattens the account like Panic. A wick does not count, and the candle already closed when the line was armed does not count.
 - **Lock 1h** — confirm once; blocks panel entries for the selected account (that connection) for one hour. Survives Quantower restart; clears when the hour is up.
 - **Lock Out** — confirm once; blocks panel entries for the selected account (that connection) for the rest of the local day. Survives Quantower restart; clears tomorrow.
 - **Ghost-order warning** — flashing alert under Panic when the account has no position but leftover working orders.
@@ -136,10 +139,11 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 3. **Enter** sends the order. Entry/TP chart lines clear (they became real orders); SL stays locked.
 4. Price touching the SL line → full account flatten + state reset.
 5. **BE line** (optional) → on touch, SL jumps to average entry + offset ticks (Settings).
-6. **Trade management** (optional, Settings) → after entry, auto BE and up to two partial exits, each a percent of the Entry↔SL distance. A partial is a reducing market order (4 contracts × 75% sells 3 and leaves 1). The second partial waits until the first fill shows up.
+6. **Trade management** (optional, Settings) → after entry, auto BE and up to two partials, each a percent of the Entry↔SL distance captured at the fill. **Program closes** draws gray TP1 and TP2 lines (drag one to change its percent) and market-closes when price reaches the line. **Limit orders at entry** places those same sizes as resting reduce limits and does not market-close them again. TP2 is a percent of what remains after TP1. A 4-lot position at 75% then 50% sells 3, then half of the leftover. The second partial waits until the first fill shows up.
 7. **Scalping** (optional) → trails the virtual SL behind broken counter-candle groups while the trade is in profit.
 8. **MA kiszállás** (optional) → while the button is on, the next time the current chart candle touches the SMA or EMA from Settings, the account is flattened like Panic. Profit and loss both count. The average uses the chart timeframe. Turning the button on while price is already on the average does not exit; the next fresh touch does. The button stays on for the following trade.
-9. **Fix contracts** that risk more than the risk amount raise the emergency flatten limit to that trade's risk until the account is flat, so the virtual SL is not cut off early.
+9. **Átzárásos kiszállás** (optional) → with a position and an SL line, places a line inside the stop. The next finished candle that closes through it flattens the account like Panic. A wick does not count.
+10. **Fix contracts** that risk more than the risk amount raise the emergency flatten limit to that trade's risk until the account is flat, so the virtual SL is not cut off early.
 
 ## Panel controls
 
@@ -155,6 +159,7 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 | **Close % + BE** | Market-close that percent now, then pull the SL line to breakeven |
 | **Scalping** | Toggle the candle-trail stop (in profit only) |
 | **MA kiszállás** | Toggle MA exit. On a fresh touch of the chart SMA/EMA, flatten the account like Panic |
+| **Átzárásos kiszállás** | Toggle the close-through line (open position and SL required). A finished candle close beyond it flattens the account; a wick does not |
 | **Enter** | Place order |
 | **Panic** | Flatten account + clear setup |
 | **Ghost warning** | Flashes under Panic if orders remain with no open position |
@@ -172,15 +177,20 @@ Indicator  (TNTradePanelLines)  ← must be on the chart for draw/drag
 - **Max open contracts** (default 10)
 - **MA exit type** — SMA or EMA, on the chart timeframe (default SMA)
 - **MA exit period** (default 20)
-- **Partial close & trade management** (master toggle)
+- **Close-through line: ticks inside SL** (toward price, 0 = on the SL) — default 4
+- **Partial close & trade management** (master toggle, off by default)
+  - **TP1 / TP2 exit** — Program closes (gray chart lines, market close on touch) or Limit orders at entry
   - **BE after (% of Entry↔SL, 0 = off)** — default 100
-  - **1st / 2nd exit level (% of Entry↔SL, 0 = off)** — defaults 100 / 200
-  - **1st / 2nd partial close (% of open qty, ceil)** — default 50 / 50
-- Entry / SL / TP / BE **line colors**, **width**, **style** (Solid, Dash, Dot, …)
+  - **1st / 2nd exit level (% of Entry↔SL, 0 = off)** — defaults 100 / 200. Dragging a TP line in Program closes mode rewrites that percent
+  - **1st partial close (% of open qty, ceil)** — default 50
+  - **2nd partial close (% of the quantity left after TP1, ceil)** — default 50
+- Entry / SL / TP / BE / close-through **line colors**, **width**, **style** (Solid, Dash, Dot, …)
 
 ## Troubleshooting
 
-- **No lines / BE / scalping / MA exit does nothing** — add **TN Trade Panel Lines** to that chart and restart Quantower after a DLL update. The indicator is counted per symbol: MNQ's panel does not see MGC's indicator. MA exit uses that chart's timeframe. The status bar warns if the indicator is missing.
+- **No lines / BE / scalping / MA exit / close-through does nothing** — add **TN Trade Panel Lines** to that chart and restart Quantower after a DLL update. The indicator is counted per symbol: MNQ's panel does not see MGC's indicator. MA exit uses that chart's timeframe. The status bar warns if the indicator is missing.
+- **TP1 / TP2 lines missing** — turn on **Partial close & trade management**, and set **TP1 / TP2 exit** to **Program closes**. A level of 0 hides that line. **Limit orders at entry** sends broker orders instead of drawing the lines. Restart Quantower after a DLL update so the indicator can draw them.
+- **Close-through ignored the candle already on the chart** — only a candle that finishes after the line is armed counts, and only its close. A wick through the line does not flatten. The button also needs an open position and the SL line.
 - **Lines or buttons jump between MNQ and MGC** — each product has its own setup. Color-link each panel to its own chart. Panic, virtual SL, and MA exit still flatten the whole selected account.
 - **MA exit did not close while price was already on the average** — arming waits for the next touch, so a candle that is sitting on the MA does not flatten until price leaves and comes back.
 - **Wrong symbol / continuous vs dated** — panel and indicator match continuous roots (e.g. `MNQ`) to dated contracts (`MNQZ6.CME`).

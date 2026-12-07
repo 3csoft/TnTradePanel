@@ -20,8 +20,12 @@ namespace TNTradePanel.Indicator
             Stop,
             TakeProfit,
             BreakEven,
-            CloseThrough
+            CloseThrough,
+            Partial1,
+            Partial2
         }
+
+        private static readonly Color PartialLineColor = Color.FromArgb(230, 118, 122, 128);
 
         private DragTarget dragging;
         private bool mouseHooked;
@@ -337,6 +341,12 @@ namespace TNTradePanel.Indicator
                         setup.CloseThrough = price;
                         setup.ShowCloseThrough = true;
                         break;
+                    case DragTarget.Partial1:
+                        this.ApplyPartialDrag(setup, price, 1);
+                        break;
+                    case DragTarget.Partial2:
+                        this.ApplyPartialDrag(setup, price, 2);
+                        break;
                 }
             }
 
@@ -524,6 +534,12 @@ namespace TNTradePanel.Indicator
 
             if (setup.ShowCloseThrough && setup.CloseThrough.HasValue && Near(y, converter.GetChartY(setup.CloseThrough.Value)))
                 return DragTarget.CloseThrough;
+            if (this.TryPartialPrice(setup, 1, out double partial1, out _, out _, out _)
+                && Near(y, converter.GetChartY(partial1)))
+                return DragTarget.Partial1;
+            if (this.TryPartialPrice(setup, 2, out double partial2, out _, out _, out _)
+                && Near(y, converter.GetChartY(partial2)))
+                return DragTarget.Partial2;
             if (setup.ShowBreakEven && setup.BreakEven.HasValue && Near(y, converter.GetChartY(setup.BreakEven.Value)))
                 return DragTarget.BreakEven;
             if (setup.ShowTakeProfit && setup.TakeProfit.HasValue && Near(y, converter.GetChartY(setup.TakeProfit.Value)))
@@ -538,7 +554,10 @@ namespace TNTradePanel.Indicator
         private const float HandleHeight = 20f;
 
         private static readonly DragTarget[] HandleHitOrder =
-            { DragTarget.CloseThrough, DragTarget.BreakEven, DragTarget.TakeProfit, DragTarget.Entry, DragTarget.Stop };
+        {
+            DragTarget.Partial1, DragTarget.Partial2, DragTarget.CloseThrough, DragTarget.BreakEven,
+            DragTarget.TakeProfit, DragTarget.Entry, DragTarget.Stop
+        };
 
         private readonly Dictionary<DragTarget, RectangleF> handleRects = new Dictionary<DragTarget, RectangleF>();
 
@@ -583,6 +602,8 @@ namespace TNTradePanel.Indicator
                         this.DrawLevel(gr, converter, clip, font, setup.Entry.Value, Color.FromArgb(setup.EntryColorArgb), "Entry", setup, DragTarget.Entry);
                     if (setup.ShowTakeProfit && setup.TakeProfit.HasValue)
                         this.DrawLevel(gr, converter, clip, font, setup.TakeProfit.Value, Color.FromArgb(setup.TakeProfitColorArgb), "TP", setup, DragTarget.TakeProfit);
+                    this.DrawProgramPartial(gr, converter, clip, font, setup, 1);
+                    this.DrawProgramPartial(gr, converter, clip, font, setup, 2);
                     if (setup.ShowBreakEven && setup.BreakEven.HasValue)
                         this.DrawLevel(gr, converter, clip, font, setup.BreakEven.Value, Color.FromArgb(setup.BreakEvenColorArgb), "BE", setup, DragTarget.BreakEven);
                     if (setup.ShowCloseThrough && setup.CloseThrough.HasValue)
@@ -642,6 +663,129 @@ namespace TNTradePanel.Indicator
             return PositionSizing.EstimateStopUsd(this.Symbol, entry, setup.StopLoss.Value, qty, direction);
         }
 
+        private void DrawProgramPartial(
+            Graphics gr, IChartWindowCoordinatesConverter converter, Rectangle clip, Font font, TradeSetup setup, int step)
+        {
+            if (!this.TryPartialPrice(setup, step, out double price, out double anchor, out int direction, out double closeQty))
+                return;
+            string label = this.BuildPartialLabel(setup, step, price, anchor, direction, closeQty);
+            DragTarget target = step == 1 ? DragTarget.Partial1 : DragTarget.Partial2;
+            this.DrawLevel(gr, converter, clip, font, price, PartialLineColor, label, setup, target);
+        }
+
+        /// <summary>
+        /// TP1/TP2 in program-closes mode. Price is anchor ± risk × level%.
+        /// After entry the risk is the distance captured at the fill, so a later BE does not move the lines.
+        /// </summary>
+        private bool TryPartialFrame(TradeSetup setup, out double anchor, out double risk, out int direction)
+        {
+            anchor = 0;
+            risk = 0;
+            direction = 0;
+            if (this.Symbol == null || setup == null || !setup.ShowProgramPartials)
+                return false;
+
+            anchor = this.ResolveEntryPrice(setup);
+            if (anchor <= 0)
+                return false;
+            direction = this.ResolveDirection(setup, anchor);
+            if (direction == 0)
+                return false;
+
+            double tick = this.Symbol.TickSize > 0 ? this.Symbol.TickSize : 0.25;
+            if (setup.ProgramPartialRisk > tick * 0.5)
+                risk = setup.ProgramPartialRisk;
+            else if (setup.StopLoss.HasValue)
+                risk = Math.Abs(anchor - setup.StopLoss.Value);
+            return risk >= tick * 0.5;
+        }
+
+        private bool TryPartialPrice(
+            TradeSetup setup, int step, out double price, out double anchor, out int direction, out double closeQty)
+        {
+            price = 0;
+            closeQty = 0;
+            if (!this.TryPartialFrame(setup, out anchor, out double risk, out direction))
+                return false;
+
+            bool done = step == 1 ? setup.Partial1Done : setup.Partial2Done;
+            double level = step == 1 ? setup.Partial1LevelPct : setup.Partial2LevelPct;
+            if (done || level <= 0)
+                return false;
+
+            price = PositionSizing.RoundToTick(this.Symbol, anchor + direction * risk * (level / 100.0));
+            if (price <= 0 || direction * (price - anchor) <= 0)
+                return false;
+            closeQty = this.PartialCloseQty(setup, step);
+            return true;
+        }
+
+        private void ApplyPartialDrag(TradeSetup setup, double price, int step)
+        {
+            if (!this.TryPartialFrame(setup, out double anchor, out double risk, out int direction))
+                return;
+
+            double tick = this.Symbol.TickSize > 0 ? this.Symbol.TickSize : 0.25;
+            double moved = direction * (price - anchor);
+            if (moved < tick)
+                moved = tick;
+            double pct = Math.Min(1000, moved / risk * 100.0);
+            if (step == 1)
+                setup.Partial1LevelPct = pct;
+            else
+                setup.Partial2LevelPct = pct;
+            setup.PartialLevelRev++;
+        }
+
+        private double PartialCloseQty(TradeSetup setup, int step)
+        {
+            Position position = this.FindOpenPosition();
+            double total;
+            if (position != null && position.Quantity > 0)
+                total = position.Quantity;
+            else
+            {
+                PositionSizeResult size = PositionSizing.Calculate(this.Symbol, setup);
+                if (size == null || !size.Ok || size.Quantity <= 0)
+                    return 0;
+                total = size.Quantity;
+            }
+
+            if (step == 2 && setup.Partial1Done)
+                return PositionSizing.CeilPartialQuantity(this.Symbol, total, setup.Partial2ClosePct);
+
+            double qty1 = PositionSizing.CeilPartialQuantity(this.Symbol, total, setup.Partial1ClosePct);
+            if (step == 1)
+                return qty1;
+            return PositionSizing.CeilPartialQuantity(this.Symbol, Math.Max(0, total - qty1), setup.Partial2ClosePct);
+        }
+
+        private string BuildPartialLabel(
+            TradeSetup setup, int step, double price, double anchor, int direction, double closeQty)
+        {
+            string name = step == 1 ? "TP1" : "TP2";
+            string priceText = this.Symbol != null ? this.Symbol.FormatPrice(price) : price.ToString("0.####");
+            if (closeQty <= 0)
+                return name + " " + priceText;
+
+            string qtyText = this.FormatLot(closeQty);
+            double? usd = PositionSizing.EstimateStopUsd(this.Symbol, anchor, price, closeQty, direction);
+            if (!usd.HasValue)
+                return name + " " + priceText + "  " + qtyText;
+
+            string sign = usd.Value >= 0 ? "+" : "−";
+            string amount = Math.Abs(usd.Value).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+            return name + " " + priceText + "  " + qtyText + "  " + sign + amount + " USD";
+        }
+
+        private string FormatLot(double quantity)
+        {
+            double step = this.Symbol != null && this.Symbol.LotStep > 0 ? this.Symbol.LotStep : 1.0;
+            if (step >= 1)
+                return ((long)Math.Round(quantity)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return quantity.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         private void DrawLevel(Graphics gr, IChartWindowCoordinatesConverter converter, Rectangle clip, Font font, double price, Color color, string label, TradeSetup setup, DragTarget target)
         {
             float y = (float)converter.GetChartY(price);
@@ -655,7 +799,10 @@ namespace TNTradePanel.Indicator
                 gr.DrawLine(pen, clip.Left, y, clip.Right, y);
             }
 
-            string text = label.StartsWith("SL ", StringComparison.Ordinal)
+            bool complete = label.StartsWith("SL ", StringComparison.Ordinal)
+                || label.StartsWith("TP1 ", StringComparison.Ordinal)
+                || label.StartsWith("TP2 ", StringComparison.Ordinal);
+            string text = complete
                 ? label
                 : label + " " + (this.Symbol != null ? this.Symbol.FormatPrice(price) : price.ToString("0.####"));
 

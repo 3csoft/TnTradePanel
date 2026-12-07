@@ -167,6 +167,25 @@ namespace TNTradePanel.Shared
             return ticks * tickCost * quantity;
         }
 
+        /// <summary>
+        /// Partial size rounded up to the lot step. 1 contract × 50% is 1.
+        /// Zero when there is nothing open or the percent is off.
+        /// </summary>
+        public static double CeilPartialQuantity(Symbol symbol, double quantity, double closePct)
+        {
+            if (quantity <= 0 || closePct <= 0)
+                return 0;
+
+            double lotStep = symbol != null && symbol.LotStep > 0 ? symbol.LotStep : 1.0;
+            double raw = quantity * (closePct / 100.0);
+            double closeQty = Math.Ceiling(raw / lotStep - 1e-9) * lotStep;
+            if (closeQty < lotStep)
+                closeQty = lotStep;
+            if (closeQty > quantity)
+                closeQty = quantity;
+            return closeQty;
+        }
+
         public static int InferDirection(Symbol symbol, TradeSetup setup)
         {
             if (setup == null)

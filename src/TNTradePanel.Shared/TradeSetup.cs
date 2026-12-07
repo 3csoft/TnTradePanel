@@ -66,6 +66,25 @@ namespace TNTradePanel.Shared
         /// <summary>Increments when a finished candle closes beyond the close-through line.</summary>
         public int CloseThroughPulse { get; set; }
 
+        /// <summary>Program-closes mode: TP1 and TP2 are gray draggable chart lines.</summary>
+        public bool ShowProgramPartials { get; set; }
+        /// <summary>TP1 distance as a percent of the entry↔SL risk. 0 hides the line.</summary>
+        public double Partial1LevelPct { get; set; } = 100;
+        /// <summary>TP2 distance as a percent of the entry↔SL risk. 0 hides the line.</summary>
+        public double Partial2LevelPct { get; set; } = 200;
+        /// <summary>Share of the open quantity closed at TP1.</summary>
+        public double Partial1ClosePct { get; set; } = 50;
+        /// <summary>Share of the quantity left after TP1, closed at TP2.</summary>
+        public double Partial2ClosePct { get; set; } = 50;
+        /// <summary>TP1 already sent for the open trade.</summary>
+        public bool Partial1Done { get; set; }
+        /// <summary>TP2 already sent for the open trade.</summary>
+        public bool Partial2Done { get; set; }
+        /// <summary>Armed entry↔SL distance. 0 means the chart derives it from the lines.</summary>
+        public double ProgramPartialRisk { get; set; }
+        /// <summary>Bumps when a TP1/TP2 drag changes the level, so the panel keeps that edit.</summary>
+        public int PartialLevelRev { get; set; }
+
         /// <summary>Use Entry line price only when the line is actually visible (cleared after entry).</summary>
         public bool HasEntryLine =>
             this.UseEntryLine && this.ShowEntry && this.Entry.HasValue;
@@ -74,7 +93,8 @@ namespace TNTradePanel.Shared
             Entry.HasValue && StopLoss.HasValue && Entry.Value != StopLoss.Value;
 
         public bool LinesVisible =>
-            this.ShowEntry || this.ShowStop || this.ShowTakeProfit || this.ShowBreakEven || this.ShowCloseThrough;
+            this.ShowEntry || this.ShowStop || this.ShowTakeProfit || this.ShowBreakEven || this.ShowCloseThrough
+            || this.ShowProgramPartials;
 
         public int Direction
         {

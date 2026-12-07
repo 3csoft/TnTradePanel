@@ -67,6 +67,8 @@ namespace TNTradePanel.Plugin
         private double partial1ClosePct = 50;
         private double partial2LevelPct = 200;
         private double partial2ClosePct = 50;
+        /// <summary>Last TP1/TP2 drag the chart reported. A newer rev replaces the level percents.</summary>
+        private int lastPartialLevelRev;
         private bool mgmtActive;
         /// <summary>True once an open position was seen for this armed management cycle.</summary>
         private bool mgmtSawPosition;
@@ -1491,6 +1493,7 @@ namespace TNTradePanel.Plugin
                 this.RefreshLockOutUi(force: false);
                 this.RefreshLock1hUi(force: false);
                 bool pulled = TradeSetupHub.TryPull(this.HubKey, ref this.hubSeq, out string command);
+                this.SyncProgramPartialLines();
                 this.EnforceFixedLossStop();
                 if (!pulled)
                     return;
@@ -1561,8 +1564,66 @@ namespace TNTradePanel.Plugin
                 this.Hub.MaExitOn = this.maExitOn;
                 this.Hub.MaType = this.maType;
                 this.Hub.MaPeriod = this.maPeriod;
+                this.WriteProgramPartialLines(this.Hub);
             }
             TradeSetupHub.NotifySetupChanged(this.HubKey);
+        }
+
+        /// <summary>
+        /// Chart drags of TP1/TP2 bump <see cref="TradeSetup.PartialLevelRev"/> and win.
+        /// Anything else (settings, a partial that already fired, the armed risk) is pushed back.
+        /// A drag in progress is left alone.
+        /// </summary>
+        private void SyncProgramPartialLines()
+        {
+            bool notify = false;
+            lock (TradeSetupHub.Sync)
+            {
+                TradeSetup hub = this.Hub;
+                if (hub.PartialLevelRev != this.lastPartialLevelRev)
+                {
+                    this.lastPartialLevelRev = hub.PartialLevelRev;
+                    this.partial1LevelPct = Math.Min(1000, Math.Max(0, hub.Partial1LevelPct));
+                    this.partial2LevelPct = Math.Min(1000, Math.Max(0, hub.Partial2LevelPct));
+                }
+
+                double risk = this.mgmtActive && this.mgmtRiskDistance > 0 ? this.mgmtRiskDistance : 0;
+                bool show = this.tradeManagementOn && this.partialExitMode == 0;
+                bool done1 = this.mgmtActive && this.mgmtPartial1Done;
+                bool done2 = this.mgmtActive && this.mgmtPartial2Done;
+                bool changed = hub.ShowProgramPartials != show
+                    || Math.Abs(hub.Partial1LevelPct - this.partial1LevelPct) > 0.001
+                    || Math.Abs(hub.Partial2LevelPct - this.partial2LevelPct) > 0.001
+                    || Math.Abs(hub.Partial1ClosePct - this.partial1ClosePct) > 0.001
+                    || Math.Abs(hub.Partial2ClosePct - this.partial2ClosePct) > 0.001
+                    || hub.Partial1Done != done1
+                    || hub.Partial2Done != done2
+                    || Math.Abs(hub.ProgramPartialRisk - risk) > 1e-8;
+                if (!changed || hub.Dragging)
+                    return;
+
+                this.WriteProgramPartialLines(hub);
+                notify = true;
+            }
+
+            if (notify)
+                TradeSetupHub.NotifySetupChanged(this.HubKey);
+        }
+
+        private void WriteProgramPartialLines(TradeSetup hub)
+        {
+            hub.ShowProgramPartials = this.tradeManagementOn && this.partialExitMode == 0;
+            if (!hub.Dragging)
+            {
+                hub.Partial1LevelPct = this.partial1LevelPct;
+                hub.Partial2LevelPct = this.partial2LevelPct;
+            }
+
+            hub.Partial1ClosePct = this.partial1ClosePct;
+            hub.Partial2ClosePct = this.partial2ClosePct;
+            hub.Partial1Done = this.mgmtActive && this.mgmtPartial1Done;
+            hub.Partial2Done = this.mgmtActive && this.mgmtPartial2Done;
+            hub.ProgramPartialRisk = this.mgmtActive && this.mgmtRiskDistance > 0 ? this.mgmtRiskDistance : 0;
         }
 
         /// <summary>
@@ -2864,13 +2925,20 @@ namespace TNTradePanel.Plugin
 
         private double? GetManagementMarkPrice(Position position, double? lastPrice)
         {
-            if (lastPrice.HasValue && lastPrice.Value > 0)
-                return lastPrice.Value;
+            if (position == null)
+                return null;
 
             int direction = position.Side == Side.Buy ? 1 : -1;
+            // The fill lives on the dated contract (MGCG7) while the chart is the continuous (MGC).
+            // Only the chart is subscribed, so the dated bid/ask can sit far from the live price.
+            // That fake profit used to pull BE through the market and the virtual SL flattened at once.
+            bool onChart = this.CurrentSymbol != null && SameSymbol(position.Symbol, this.CurrentSymbol);
+            if (onChart && lastPrice.HasValue && lastPrice.Value > 0)
+                return lastPrice.Value;
+
             try
             {
-                Symbol symbol = position.Symbol ?? this.CurrentSymbol;
+                Symbol symbol = onChart ? this.CurrentSymbol : (position.Symbol ?? this.CurrentSymbol);
                 if (symbol == null)
                     return null;
                 if (direction > 0 && symbol.Bid > 0)
@@ -2884,6 +2952,8 @@ namespace TNTradePanel.Plugin
             {
             }
 
+            if (!onChart && lastPrice.HasValue && lastPrice.Value > 0)
+                return lastPrice.Value;
             return null;
         }
 
@@ -3080,6 +3150,18 @@ namespace TNTradePanel.Plugin
                 position.Symbol ?? this.CurrentSymbol,
                 position.OpenPrice + dir * this.beOffsetTicks * tick);
 
+            // BE is only a few ticks past entry. If price has not cleared that level yet, the new
+            // stop is already through the market and the virtual SL flattens on the next check.
+            double? market = this.GetManagementMarkPrice(position, null);
+            if (market.HasValue && market.Value > 0)
+            {
+                bool through = dir > 0
+                    ? beStop >= market.Value - tick * 0.5
+                    : beStop <= market.Value + tick * 0.5;
+                if (through)
+                    return null;
+            }
+
             lock (TradeSetupHub.Sync)
             {
                 this.Hub.ShowStop = true;
@@ -3134,11 +3216,21 @@ namespace TNTradePanel.Plugin
                     this.mgmtQtyBeforePartial = position.Quantity;
                     this.mgmtAwaitingFill = closeQty + 1e-6 < position.Quantity;
                     this.lastLimitText = null;
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    int direction = position.Side == Side.Buy ? 1 : -1;
+                    double? mark = this.GetManagementMarkPrice(position, null);
+                    double? profit = mark.HasValue
+                        ? PositionSizing.EstimateStopUsd(symbol, position.OpenPrice, mark.Value, closeQty, direction)
+                        : null;
+                    string profitText = profit.HasValue
+                        ? " (" + (profit.Value >= 0 ? "+" : "−") + Math.Abs(profit.Value).ToString("0.##", inv) + " USD)"
+                        : string.Empty;
                     this.SetStatus("TM: partial #" + step + " sent "
                         + FormatQty(symbol, closeQty)
                         + " of " + FormatQty(symbol, position.Quantity)
+                        + profitText
                         + " at "
-                        + (step == 1 ? this.partial1LevelPct : this.partial2LevelPct).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)
+                        + (step == 1 ? this.partial1LevelPct : this.partial2LevelPct).ToString("0.#", inv)
                         + "%R.");
                     return true;
                 }
@@ -3161,17 +3253,7 @@ namespace TNTradePanel.Plugin
 
         private double CeilPartialQuantity(Symbol symbol, double quantity, double closePct)
         {
-            if (quantity <= 0 || closePct <= 0)
-                return 0;
-
-            double lotStep = symbol != null && symbol.LotStep > 0 ? symbol.LotStep : 1.0;
-            double raw = quantity * (closePct / 100.0);
-            double closeQty = Math.Ceiling(raw / lotStep - 1e-9) * lotStep;
-            if (closeQty < lotStep)
-                closeQty = lotStep;
-            if (closeQty > quantity)
-                closeQty = quantity;
-            return closeQty;
+            return PositionSizing.CeilPartialQuantity(symbol, quantity, closePct);
         }
 
         private int CountTicks(double fromPrice, double? toPrice)
@@ -3616,7 +3698,16 @@ namespace TNTradePanel.Plugin
                 MaPeriod = source.MaPeriod,
                 MaExitPulse = source.MaExitPulse,
                 CloseThroughOffsetTicks = source.CloseThroughOffsetTicks,
-                CloseThroughPulse = source.CloseThroughPulse
+                CloseThroughPulse = source.CloseThroughPulse,
+                ShowProgramPartials = source.ShowProgramPartials,
+                Partial1LevelPct = source.Partial1LevelPct,
+                Partial2LevelPct = source.Partial2LevelPct,
+                Partial1ClosePct = source.Partial1ClosePct,
+                Partial2ClosePct = source.Partial2ClosePct,
+                Partial1Done = source.Partial1Done,
+                Partial2Done = source.Partial2Done,
+                ProgramPartialRisk = source.ProgramPartialRisk,
+                PartialLevelRev = source.PartialLevelRev
             };
         }
     }

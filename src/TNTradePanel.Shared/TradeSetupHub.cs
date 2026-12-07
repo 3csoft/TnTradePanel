@@ -218,6 +218,15 @@ namespace TNTradePanel.Shared
             to.MaExitPulse = from.MaExitPulse;
             to.CloseThroughOffsetTicks = from.CloseThroughOffsetTicks;
             to.CloseThroughPulse = from.CloseThroughPulse;
+            to.ShowProgramPartials = from.ShowProgramPartials;
+            to.Partial1LevelPct = from.Partial1LevelPct;
+            to.Partial2LevelPct = from.Partial2LevelPct;
+            to.Partial1ClosePct = from.Partial1ClosePct;
+            to.Partial2ClosePct = from.Partial2ClosePct;
+            to.Partial1Done = from.Partial1Done;
+            to.Partial2Done = from.Partial2Done;
+            to.ProgramPartialRisk = from.ProgramPartialRisk;
+            to.PartialLevelRev = from.PartialLevelRev;
         }
 
         private static string Format(TradeSetup setup)
@@ -258,7 +267,16 @@ namespace TNTradePanel.Shared
                 "mp=" + setup.MaPeriod.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "mq=" + setup.MaExitPulse.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "zo=" + setup.CloseThroughOffsetTicks.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "zq=" + setup.CloseThroughPulse.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                "zq=" + setup.CloseThroughPulse.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "pp=" + (setup.ShowProgramPartials ? "1" : "0"),
+                "p1=" + setup.Partial1LevelPct.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "p2=" + setup.Partial2LevelPct.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "q1=" + setup.Partial1ClosePct.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "q2=" + setup.Partial2ClosePct.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "d1=" + (setup.Partial1Done ? "1" : "0"),
+                "d2=" + (setup.Partial2Done ? "1" : "0"),
+                "rk=" + setup.ProgramPartialRisk.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "pr=" + setup.PartialLevelRev.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         private static TradeSetup Parse(string payload)
@@ -394,6 +412,39 @@ namespace TNTradePanel.Shared
                     case "zq":
                         if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int zPulse))
                             setup.CloseThroughPulse = Math.Max(0, zPulse);
+                        break;
+                    case "pp":
+                        setup.ShowProgramPartials = value == "1";
+                        break;
+                    case "p1":
+                        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double p1))
+                            setup.Partial1LevelPct = Math.Max(0, p1);
+                        break;
+                    case "p2":
+                        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double p2))
+                            setup.Partial2LevelPct = Math.Max(0, p2);
+                        break;
+                    case "q1":
+                        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double q1))
+                            setup.Partial1ClosePct = Math.Max(0, q1);
+                        break;
+                    case "q2":
+                        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double q2))
+                            setup.Partial2ClosePct = Math.Max(0, q2);
+                        break;
+                    case "d1":
+                        setup.Partial1Done = value == "1";
+                        break;
+                    case "d2":
+                        setup.Partial2Done = value == "1";
+                        break;
+                    case "rk":
+                        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double risk))
+                            setup.ProgramPartialRisk = Math.Max(0, risk);
+                        break;
+                    case "pr":
+                        if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int prev))
+                            setup.PartialLevelRev = Math.Max(0, prev);
                         break;
                 }
             }
